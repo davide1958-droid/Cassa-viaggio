@@ -657,18 +657,24 @@ function reportModel(from, to, o) {
       if (m.type === 'exp') {
         const k = (m.excluded || []).length;
         const sub = [m.cat, !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : '')].filter(Boolean).join(' · ');
-        return {cells: [m.time || '', rec[m.id] || '–', m.desc + (m.place ? ' – ' + m.place : '') + '\n' + sub, m.paidBy ? m.paidBy + '\n(fuori cassa)' : 'Cassa', k ? 'Esclusi: ' + m.excluded.join(', ') : 'Tutti', fmt(m.amount), m.cur, eurS(m.amount, m.cur), fmt(T.n - k > 0 ? m.amount / (T.n - k) : 0)]};
+        return {cells: [m.time || '', rec[m.id] || '–', m.desc + (m.place ? ' – ' + m.place : '') + '\n' + sub, m.paidBy ? m.paidBy + '\n(fuori cassa)' : 'Cassa', k ? 'Esclusi: ' + m.excluded.join(', ') : 'Tutti', fmt(m.amount), m.cur, eurS(m.amount, m.cur)]};
       }
-      if (m.type === 'ref') return {cells: [m.time || '', '', 'Rimborso a ' + m.person + '\n' + (m.kind === 'adv' ? 'anticipo di ' : 'quota di ') + descOf(m.expId) + (m.note ? ' · ' + m.note : ''), 'Cassa', m.person, fmt(m.amount), m.cur, eurS(m.amount, m.cur), '']};
-      return {cells: [m.time || '', '', 'Rettifica dopo conteggio' + (m.note ? '\n' + m.note : ''), 'Cassa', '', (m.amount >= 0 ? '+' : '−') + fmt(Math.abs(m.amount)), m.cur, '', '']};
+      if (m.type === 'ref') return {cells: [m.time || '', '', 'Rimborso a ' + m.person + '\n' + (m.kind === 'adv' ? 'anticipo di ' : 'quota di ') + descOf(m.expId) + (m.note ? ' · ' + m.note : ''), 'Cassa', m.person, fmt(m.amount), m.cur, eurS(m.amount, m.cur)]};
+      return {cells: [m.time || '', '', 'Rettifica dopo conteggio' + (m.note ? '\n' + m.note : ''), 'Cassa', '', (m.amount >= 0 ? '+' : '−') + fmt(Math.abs(m.amount)), m.cur, '']};
     });
     const pend = pendingList(cd).filter(x => x.amount - x.paid > 0.004);
-    rows.push({style: 'tot', cells: [sp('Totale uscite del giorno', 5), sp(ml(spd), 2), fmt(sumE(spd)), '']});
-    rows.push({style: 'tot2', cells: [sp('Progressivo spese al ' + dmy(d), 5), sp(ml(cd.spent), 2), fmt(sumE(cd.spent)), '']});
-    rows.push({style: 'tot2', cells: [sp('Saldo di cassa a fine giornata', 5), sp(ml(cd.cash), 2), fmt(cd.cashEUR.s), '']});
-    if (pend.length) rows.push({style: 'tot2', cells: [sp('Rimborsi ancora da dare: ' + pend.map(x => x.person + ' (“' + x.m.desc + '”)').join(', '), 5), sp(ml(accum(pend, x => x.amount - x.paid)), 2), '', '']});
+    const curRows = (style, label, obj) => curList(obj).map((k, i) => ({style, cells: [sp(i ? '' : label, 5), fmt(obj[k]), k, eurS(obj[k], k)]}));
+    rows.push(...(curList(spd).length ? curRows('tot', 'Totale uscite del giorno', spd) : [{style: 'tot', cells: [sp('Totale uscite del giorno', 5), fmt(0), '', '']}]));
+    rows.push(...curRows('tot2', 'Progressivo spese al ' + dmy(d), cd.spent));
+    const res = {}; curList(cd.cash, {all: true}).filter(k => T.currencies.includes(k) || Math.abs(cd.cash[k]) > 0.004).forEach(k => res[k] = cd.cash[k]);
+    rows.push(...Object.keys(res).map((k, i) => ({style: 'tot', cells: [sp(i ? '' : 'Residuo in cassa a fine giornata', 5), fmt(res[k]), k, eurS(res[k], k)]})));
+    if (pend.length) {
+      rows.push(...pend.map((x, i) => ({style: 'tot2', cells: [sp((i ? '' : 'Debiti della cassa (rimborsi non ancora pagati):\n') + '  ' + x.person + ' – ' + (x.kind === 'adv' ? 'anticipo di “' : 'quota di “') + x.m.desc + '” del ' + dmy(x.m.date), 5), fmt(x.amount - x.paid), x.cur, eurS(x.amount - x.paid, x.cur)]})));
+      const deb = accum(pend, x => x.amount - x.paid); const net = {...res}; for (const k in deb) net[k] = (net[k] || 0) - deb[k];
+      rows.push(...curList(net, {all: true}).map((k, i) => ({style: 'tot', cells: [sp(i ? '' : 'Residuo al netto dei debiti', 5), fmt(net[k]), k, eurS(net[k], k)]})));
+    } else rows.push({style: 'tot2', cells: [sp('Debiti della cassa: nessun rimborso da pagare', 5), '', '', '']});
     B({h3: (n >= 1 ? 'Giorno ' + n + ' – ' : '') + longDate(d)});
-    B({head: ['Ora', 'Rif.', 'Descrizione / Voce', 'Pagato da', 'Partecipanti', 'Importo', 'Val.', '€', 'Quota/testa'], right: [5, 7, 8], widths: [10, 9, null, 20, 24, 21, 10, 16, 18], rows});
+    B({head: ['Ora', 'Rif.', 'Descrizione / Voce', 'Pagato da', 'Partecipanti', 'Importo', 'Val.', '€'], right: [5, 7], widths: [10, 9, null, 22, 28, 22, 11, 18], rows});
   }
   const expsR = inRange.filter(m => m.type === 'exp'); const expTot = accum(expsR);
   B({head: null, right: [1, 2], widths: [null, 40, 28], rows: [{style: 'tot', cells: ['Totale uscite del periodo ' + dmy(from) + ' – ' + dmy(to), ml(expTot), fmt(sumE(expTot)) + ' €']}]});
