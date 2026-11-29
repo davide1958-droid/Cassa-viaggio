@@ -607,92 +607,183 @@ function renderStampa() {
    <label class="check"><input type="checkbox" id="pCat" checked> Riepilogo per categoria</label>
    <label class="check"><input type="checkbox" id="pClose" checked> Nella chiusura, dettaglio per chi ha crediti</label>
    <label class="check"><input type="checkbox" id="pPhotos" checked> Allegato con le foto degli scontrini</label>
-   <button class="btn primary big" id="pPrint">Crea il PDF</button>
-   <span class="hint">Si apre la stampa del telefono: come stampante scegli “Salva come PDF”.</span></div>
+   <button class="btn primary big" id="pPdf">Salva o condividi il PDF</button>
+   <span class="hint">Crea il file PDF: puoi salvarlo, mandarlo per email o WhatsApp, o metterlo su Drive.</span>
+   <button class="btn" id="pPrint">Stampa</button>
+   <span class="hint">Per stampare con una stampante collegata al telefono.</span></div>
    <div class="card"><h2>Foglio Excel</h2><p class="muted small" style="margin:0">Tutti i movimenti del periodo scelto, una riga ciascuno, da aprire con Excel.</p><button class="btn" id="pCsv">Esporta per Excel</button></div>`;
   const setR = (a, b) => { $('#pFrom').value = a; $('#pTo').value = b; };
   const t = todayISO(); const clamp = d => d < days[0] ? days[0] : d > days[days.length - 1] ? days[days.length - 1] : d;
   $('#pAll').onclick = () => setR(days[0], days[days.length - 1]); $('#pToday').onclick = () => setR(clamp(t), clamp(t)); $('#pUntil').onclick = () => setR(days[0], clamp(t));
   const range = () => { let a = $('#pFrom').value, b = $('#pTo').value; if (a > b) [a, b] = [b, a]; return [a, b]; };
-  $('#pPrint').onclick = () => { const [a, b] = range(); printReport(a, b, {cash: $('#pCash').checked, cat: $('#pCat').checked, close: $('#pClose').checked, photos: $('#pPhotos').checked}); };
+  const opts = () => ({cash: $('#pCash').checked, cat: $('#pCat').checked, close: $('#pClose').checked, photos: $('#pPhotos').checked});
+  $('#pPrint').onclick = () => { const [a, b] = range(); printReport(a, b, opts()); };
+  $('#pPdf').onclick = () => { const [a, b] = range(); pdfReport(a, b, opts()); };
   $('#pCsv').onclick = () => { const [a, b] = range(); exportCSV(a, b); };
 }
-async function printReport(from, to, o) {
+// Il rendiconto è descritto una volta sola (reportModel) e poi disegnato come PDF (file) o come pagina da stampare.
+function reportModel(from, to, o) {
   const rec = receiptNumbers(T), R = compute(T).rates;
   const eurS = (v, c) => R[c] != null ? fmt(v * R[c]) : '–';
   const sumE = obj => Object.keys(obj).reduce((s, c) => s + (R[c] != null ? obj[c] * R[c] : 0), 0);
   const accum = (list, f = m => m.amount) => list.reduce((a, m) => (a[m.cur] = (a[m.cur] || 0) + f(m), a), {});
-  const multiBr = obj => curList(obj).map(k => fmt(obj[k], k)).join('<br>') || fmt(0, 'EUR');
+  const ml = obj => curList(obj).map(k => fmt(obj[k], k)).join('\n') || fmt(0, 'EUR');
+  const sp = (c, n) => ({c, span: n});
   const days = tripDays(T).filter(d => d >= from && d <= to);
   const inRange = T.movs.filter(m => m.date >= from && m.date <= to).sort(byTime);
   const q0 = T.movs.filter(m => m.type === 'dep' && !m.who && m.perHead).sort(byTime)[0];
-  const descOf = id => { const e = T.movs.find(x => x.id === id); return e ? '“' + esc(e.desc) + '” del ' + dmy(e.date) : ''; };
-  let html = `<div class="pr"><h1>Rendiconto cassa comune</h1><div class="meta">
-    <span><b>Viaggio / Destinazione:</b> ${esc(T.name)}</span><span><b>Periodo:</b> ${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</span><span><b>Pratica:</b> ${esc(T.code || '–')}</span>
-    <span><b>Coordinatore:</b> ${esc(T.coordinator || '–')}</span><span><b>Cassiere:</b> ${esc(T.cashier || T.coordinator || '–')}</span><span><b>Estratto:</b> ${dmy(from)} – ${dmy(to)}</span>
-    <span><b>Numero partecipanti:</b> ${T.n}</span><span><b>Quota iniziale pro capite:</b> ${q0 ? fmt(q0.perHead, q0.cur) : '–'}</span><span><b>Stampato il:</b> ${dmy(todayISO())}</span></div>
-  <p class="note">Importi nella valuta in cui sono stati pagati. Controvalore in euro al cambio medio del viaggio: ${Object.keys(R).filter(k => k !== 'EUR').map(k => '1 ' + k + ' = ' + R[k].toFixed(5).replace('.', ',') + ' €').join('; ') || 'solo euro'}. Rif. = numero dello scontrino in allegato.</p>`;
+  const descOf = id => { const e = T.movs.find(x => x.id === id); return e ? '“' + e.desc + '” del ' + dmy(e.date) : ''; };
+  const M = {title: 'Rendiconto cassa comune', name: T.name, blocks: [], photos: []};
+  M.meta = [['Viaggio / Destinazione', T.name], ['Periodo', dmy(T.start) + (T.end ? ' – ' + dmy(T.end) : '')], ['Pratica', T.code || '–'],
+    ['Coordinatore', T.coordinator || '–'], ['Cassiere', T.cashier || T.coordinator || '–'], ['Estratto', dmy(from) + ' – ' + dmy(to)],
+    ['Numero partecipanti', String(T.n)], ['Quota iniziale pro capite', q0 ? fmt(q0.perHead, q0.cur) : '–'], ['Stampato il', dmy(todayISO())]];
+  M.note = 'Importi nella valuta in cui sono stati pagati. Controvalore in euro al cambio medio del viaggio: ' + (Object.keys(R).filter(k => k !== 'EUR').map(k => '1 ' + k + ' = ' + R[k].toFixed(5).replace('.', ',') + ' €').join('; ') || 'solo euro') + '. Rif. = numero dello scontrino in allegato.';
+  const B = x => M.blocks.push(x);
   // 1. Versamenti
   const deps = inRange.filter(m => m.type === 'dep'); const depTot = accum(deps);
-  html += `<h2>1. Versamenti (entrate)</h2><table><thead><tr><th>Data</th><th>Partecipante / Causale</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th><th>Note</th></tr></thead><tbody>
-    ${deps.map(m => `<tr><td>${dmy(m.date)}</td><td>${m.who ? esc(m.who) : 'Tutti' + (m.perHead ? ' (quota ' + fmt(m.perHead) + ' × ' + T.n + ')' : '')}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td class="note">${esc(m.note || '')}</td></tr>`).join('') || '<tr><td colspan="6" class="note">Nessun versamento nel periodo.</td></tr>'}
-    <tr class="tot"><td colspan="2">Totale entrate</td><td class="r" colspan="2">${multiBr(depTot)}</td><td class="r">${fmt(sumE(depTot))}</td><td></td></tr></tbody></table>`;
+  B({h2: '1. Versamenti (entrate)'});
+  B({head: ['Data', 'Partecipante / Causale', 'Importo', 'Val.', '€', 'Note'], right: [2, 4], widths: [18, 52, 24, 12, 20, null],
+    rows: [...(deps.length ? deps.map(m => ({cells: [dmy(m.date), m.who ? m.who : 'Tutti' + (m.perHead ? ' (quota ' + fmt(m.perHead) + ' × ' + T.n + ')' : ''), fmt(m.amount), m.cur, eurS(m.amount, m.cur), m.note || '']})) : [{cells: [sp('Nessun versamento nel periodo.', 6)]}]),
+      {style: 'tot', cells: [sp('Totale entrate', 2), sp(ml(depTot), 2), fmt(sumE(depTot)), '']}]});
   const fxs = inRange.filter(m => m.type === 'fx');
-  if (o.cash && fxs.length) html += `<h2>Cambi valuta</h2><table><thead><tr><th>Data</th><th class="r">Dato</th><th class="r">Ricevuto</th><th>Tasso</th><th>Note</th></tr></thead><tbody>${fxs.map(m => `<tr><td>${dmy(m.date)}</td><td class="r">${fmt(m.fromAmt, m.fromCur)}</td><td class="r">${fmt(m.toAmt, m.toCur)}</td><td>1 ${esc(m.fromCur)} = ${NF.format(m.toAmt / m.fromAmt)} ${esc(m.toCur)}</td><td class="note">${esc(m.note || '')}</td></tr>`).join('')}</tbody></table>`;
+  if (o.cash && fxs.length) { B({h3: 'Cambi valuta'}); B({head: ['Data', 'Dato', 'Ricevuto', 'Tasso', 'Note'], right: [1, 2], widths: [18, 30, 34, 42, null], rows: fxs.map(m => ({cells: [dmy(m.date), fmt(m.fromAmt, m.fromCur), fmt(m.toAmt, m.toCur), '1 ' + m.fromCur + ' = ' + NF.format(m.toAmt / m.fromAmt) + ' ' + m.toCur, m.note || '']}))}); }
   // 2. Registro spese
-  html += `<h2>2. Registro spese (uscite), giorno per giorno</h2>`;
+  B({h2: '2. Registro spese (uscite), giorno per giorno'});
   for (const d of days) {
     const dm = T.movs.filter(m => m.date === d && (m.type === 'exp' || (o.cash && (m.type === 'ref' || m.type === 'adj')))).sort(byTime);
     if (!dm.length) continue;
-    const sp = accum(dm.filter(m => m.type === 'exp')); const cd = compute(T, d); const n = dayNum(T, d);
+    const spd = accum(dm.filter(m => m.type === 'exp')); const cd = compute(T, d); const n = dayNum(T, d);
     const rows = dm.map(m => {
       if (m.type === 'exp') {
-        const k = (m.excluded || []).length; const notes = [esc(m.cat), !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + esc(m.noReceipt) : '')].filter(Boolean).join(' · ');
-        return `<tr><td>${esc(m.time || '')}</td><td>${rec[m.id] || '–'}</td><td><b>${esc(m.desc)}</b>${m.place ? ' – ' + esc(m.place) : ''}<div class="note">${notes}</div></td><td>${m.paidBy ? esc(m.paidBy) + '<div class="note">fuori cassa</div>' : 'Cassa'}</td><td>${k ? 'Esclusi: ' + esc(m.excluded.join(', ')) : 'Tutti'}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td class="r">${fmt(T.n - k > 0 ? m.amount / (T.n - k) : 0)}</td></tr>`;
+        const k = (m.excluded || []).length;
+        const sub = [m.cat, !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : '')].filter(Boolean).join(' · ');
+        return {cells: [m.time || '', rec[m.id] || '–', m.desc + (m.place ? ' – ' + m.place : '') + '\n' + sub, m.paidBy ? m.paidBy + '\n(fuori cassa)' : 'Cassa', k ? 'Esclusi: ' + m.excluded.join(', ') : 'Tutti', fmt(m.amount), m.cur, eurS(m.amount, m.cur), fmt(T.n - k > 0 ? m.amount / (T.n - k) : 0)]};
       }
-      if (m.type === 'ref') return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Rimborso a ${esc(m.person)}</i><div class="note">${m.kind === 'adv' ? 'anticipo di ' : 'quota di '}${descOf(m.expId)}${m.note ? ' · ' + esc(m.note) : ''}</div></td><td>Cassa</td><td>${esc(m.person)}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td></td></tr>`;
-      return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Rettifica dopo conteggio</i><div class="note">${esc(m.note || '')}</div></td><td>Cassa</td><td></td><td class="r">${m.amount >= 0 ? '+' : '−'}${fmt(Math.abs(m.amount))}</td><td>${esc(m.cur)}</td><td></td><td></td></tr>`;
-    }).join('');
+      if (m.type === 'ref') return {cells: [m.time || '', '', 'Rimborso a ' + m.person + '\n' + (m.kind === 'adv' ? 'anticipo di ' : 'quota di ') + descOf(m.expId) + (m.note ? ' · ' + m.note : ''), 'Cassa', m.person, fmt(m.amount), m.cur, eurS(m.amount, m.cur), '']};
+      return {cells: [m.time || '', '', 'Rettifica dopo conteggio' + (m.note ? '\n' + m.note : ''), 'Cassa', '', (m.amount >= 0 ? '+' : '−') + fmt(Math.abs(m.amount)), m.cur, '', '']};
+    });
     const pend = pendingList(cd).filter(x => x.amount - x.paid > 0.004);
-    html += `<div class="day"><h3>${n >= 1 ? 'Giorno ' + n + ' – ' : ''}${longDate(d)}</h3><table><thead><tr><th>Ora</th><th>Rif.</th><th>Descrizione / Voce</th><th>Pagato da</th><th>Partecipanti</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th><th class="r">Quota/testa</th></tr></thead><tbody>${rows}
-      <tr class="tot"><td colspan="5">Totale uscite del giorno</td><td class="r" colspan="2">${multiBr(sp)}</td><td class="r">${fmt(sumE(sp))}</td><td></td></tr>
-      <tr class="tot2"><td colspan="5">Progressivo spese al ${dmy(d)}</td><td class="r" colspan="2">${multiBr(cd.spent)}</td><td class="r">${fmt(sumE(cd.spent))}</td><td></td></tr>
-      <tr class="tot2"><td colspan="5">Saldo di cassa a fine giornata</td><td class="r" colspan="2">${multiBr(cd.cash)}</td><td class="r">${fmt(cd.cashEUR.s)}</td><td></td></tr>
-      ${pend.length ? `<tr class="tot2"><td colspan="5">Rimborsi ancora da dare: ${pend.map(x => esc(x.person) + ' (“' + esc(x.m.desc) + '”)').join(', ')}</td><td class="r" colspan="2">${multiBr(accum(pend, x => x.amount - x.paid))}</td><td></td><td></td></tr>` : ''}</tbody></table></div>`;
+    rows.push({style: 'tot', cells: [sp('Totale uscite del giorno', 5), sp(ml(spd), 2), fmt(sumE(spd)), '']});
+    rows.push({style: 'tot2', cells: [sp('Progressivo spese al ' + dmy(d), 5), sp(ml(cd.spent), 2), fmt(sumE(cd.spent)), '']});
+    rows.push({style: 'tot2', cells: [sp('Saldo di cassa a fine giornata', 5), sp(ml(cd.cash), 2), fmt(cd.cashEUR.s), '']});
+    if (pend.length) rows.push({style: 'tot2', cells: [sp('Rimborsi ancora da dare: ' + pend.map(x => x.person + ' (“' + x.m.desc + '”)').join(', '), 5), sp(ml(accum(pend, x => x.amount - x.paid)), 2), '', '']});
+    B({h3: (n >= 1 ? 'Giorno ' + n + ' – ' : '') + longDate(d)});
+    B({head: ['Ora', 'Rif.', 'Descrizione / Voce', 'Pagato da', 'Partecipanti', 'Importo', 'Val.', '€', 'Quota/testa'], right: [5, 7, 8], widths: [10, 9, null, 20, 24, 21, 10, 16, 18], rows});
   }
   const expsR = inRange.filter(m => m.type === 'exp'); const expTot = accum(expsR);
-  html += `<table><tbody><tr class="tot"><td>Totale uscite del periodo ${dmy(from)} – ${dmy(to)}</td><td class="r">${multiBr(expTot)}</td><td class="r">${fmt(sumE(expTot))} €</td></tr></tbody></table>`;
+  B({head: null, right: [1, 2], widths: [null, 40, 28], rows: [{style: 'tot', cells: ['Totale uscite del periodo ' + dmy(from) + ' – ' + dmy(to), ml(expTot), fmt(sumE(expTot)) + ' €']}]});
   if (o.cat) {
     const cat = {}; expsR.forEach(m => { cat[m.cat] = cat[m.cat] || {}; cat[m.cat][m.cur] = (cat[m.cat][m.cur] || 0) + m.amount; });
-    html += `<h2>Spese per categoria</h2><table><thead><tr><th>Categoria</th><th class="r">Importi</th><th class="r">€</th></tr></thead><tbody>${Object.keys(cat).sort().map(k => `<tr><td>${esc(k)}</td><td class="r">${multiBr(cat[k])}</td><td class="r">${fmt(sumE(cat[k]))}</td></tr>`).join('')}</tbody></table>`;
+    B({h2: 'Spese per categoria'}); B({head: ['Categoria', 'Importi', '€'], right: [1, 2], widths: [null, 40, 28], rows: Object.keys(cat).sort().map(k => ({cells: [k, ml(cat[k]), fmt(sumE(cat[k]))]}))});
   }
-  // 3. Riepilogo e chiusura
+  // 3. Chiusura
   const c = compute(T, to);
-  const adv = accum(c.movs.filter(m => m.type === 'exp' && m.paidBy)); const refs = accum(c.movs.filter(m => m.type === 'ref')); const adj = accum(c.movs.filter(m => m.type === 'adj'));
+  const adv = accum(c.movs.filter(m => m.type === 'exp' && m.paidBy)), refs = accum(c.movs.filter(m => m.type === 'ref')), adj = accum(c.movs.filter(m => m.type === 'adj'));
   const names = Object.keys(c.people).filter(nm => Math.abs(c.people[nm].creditEUR) > 0.004).sort();
-  html += `<h2>3. Riepilogo e chiusura cassa al ${dmy(to)}</h2><table><tbody>
-    <tr><td>Totale versato in cassa</td><td class="r">${multiBr(c.deposits)}</td><td class="r">${fmt(sumE(c.deposits))} €</td></tr>
-    <tr><td>Totale spese comuni</td><td class="r">${multiBr(c.spent)}</td><td class="r">${fmt(c.spentEUR.s)} €</td></tr>
-    ${curList(adv).length ? `<tr><td class="note">di cui pagate da partecipanti con mezzi propri (fuori cassa)</td><td class="r">${multiBr(adv)}</td><td class="r">${fmt(sumE(adv))} €</td></tr>` : ''}
-    ${curList(refs).length ? `<tr><td>Rimborsi pagati dalla cassa</td><td class="r">${multiBr(refs)}</td><td class="r">${fmt(sumE(refs))} €</td></tr>` : ''}
-    ${curList(adj).length ? `<tr><td>Rettifiche dopo conteggio</td><td class="r">${multiBr(adj)}</td><td class="r">${fmt(sumE(adj))} €</td></tr>` : ''}
-    <tr class="tot"><td>Saldo residuo in cassa</td><td class="r">${multiBr(c.cash)}</td><td class="r">${fmt(c.cashEUR.s)} €</td></tr>
-    ${names.length ? `<tr><td>Crediti personali ancora aperti (rimborsi e anticipi da saldare, versamenti personali)</td><td></td><td class="r">${fmt(c.creditsEUR)} €</td></tr>` : ''}
-    <tr class="tot"><td>Resto pro capite a fine viaggio (${names.length ? 'saldo − crediti' : 'saldo'}, diviso ${T.n})</td><td></td><td class="r">${fmt(c.share)} €</td></tr>
-    ${o.close ? names.map(nm => `<tr><td>${esc(nm)}: resto pro capite + suo credito ${multi(c.people[nm].credit)}</td><td></td><td class="r">${fmt(c.share + c.people[nm].creditEUR)} €</td></tr>`).join('') : ''}
-  </tbody></table><p class="note">Saldo e resto in euro calcolati al cambio medio del viaggio; la valuta locale avanzata va convertita al cambio effettivo.${missingRates(c).length ? ' <b>Attenzione: manca il tasso di cambio di ' + missingRates(c).join(', ') + ', quindi i valori in euro sono incompleti.</b>' : ''}</p>`;
-  html += `<div class="sign"><span>Il coordinatore ______________________</span><span>Il cassiere ______________________</span></div>`;
-  const photos = o.photos ? expsR.filter(m => m.photo) : [];
-  if (photos.length) {
-    const urls = await Promise.all(photos.map(m => getPhotoURL(m.photo)));
-    html += `<div class="att"><h2>Allegato – Scontrini</h2><div class="recgrid">${photos.map((m, i) => `<div class="rec">${urls[i] ? `<img src="${urls[i]}" alt="">` : ''}<b>${rec[m.id]}</b> · Giorno ${dayNum(T, m.date)} (${dmy(m.date)}) · ${esc(m.desc)} · ${fmt(m.amount, m.cur)}</div>`).join('')}</div></div>`;
+  const rows = [{cells: ['Totale versato in cassa', ml(c.deposits), fmt(sumE(c.deposits)) + ' €']}, {cells: ['Totale spese comuni', ml(c.spent), fmt(c.spentEUR.s) + ' €']}];
+  if (curList(adv).length) rows.push({cells: ['  di cui pagate da partecipanti con mezzi propri (fuori cassa)', ml(adv), fmt(sumE(adv)) + ' €']});
+  if (curList(refs).length) rows.push({cells: ['Rimborsi pagati dalla cassa', ml(refs), fmt(sumE(refs)) + ' €']});
+  if (curList(adj).length) rows.push({cells: ['Rettifiche dopo conteggio', ml(adj), fmt(sumE(adj)) + ' €']});
+  rows.push({style: 'tot', cells: ['Saldo residuo in cassa', ml(c.cash), fmt(c.cashEUR.s) + ' €']});
+  if (names.length) rows.push({cells: ['Crediti personali ancora aperti (rimborsi e anticipi da saldare, versamenti personali)', '', fmt(c.creditsEUR) + ' €']});
+  rows.push({style: 'tot', cells: ['Resto pro capite a fine viaggio (' + (names.length ? 'saldo − crediti' : 'saldo') + ', diviso ' + T.n + ')', '', fmt(c.share) + ' €']});
+  if (o.close) names.forEach(nm => rows.push({cells: [nm + ': resto pro capite + suo credito ' + multi(c.people[nm].credit), '', fmt(c.share + c.people[nm].creditEUR) + ' €']}));
+  B({h2: '3. Riepilogo e chiusura cassa al ' + dmy(to)}); B({head: null, right: [1, 2], widths: [null, 40, 28], rows});
+  const mr = missingRates(c);
+  B({p: 'Saldo e resto in euro calcolati al cambio medio del viaggio; la valuta locale avanzata va convertita al cambio effettivo.' + (mr.length ? ' ATTENZIONE: manca il tasso di cambio di ' + mr.join(', ') + ', quindi i valori in euro sono incompleti.' : '')});
+  B({sign: ['Il coordinatore', 'Il cassiere']});
+  if (o.photos) M.photos = expsR.filter(m => m.photo).map(m => ({id: m.photo, caption: rec[m.id] + ' · Giorno ' + dayNum(T, m.date) + ' (' + dmy(m.date) + ') · ' + m.desc + ' · ' + fmt(m.amount, m.cur)}));
+  return M;
+}
+
+function modelToHTML(M, urls) {
+  const cell = (c, i, b, tag) => { const o = typeof c === 'object' && c ? c : {c}; const r = b.right.includes(i) ? ' class="r"' : ''; return `<${tag}${r}${o.span > 1 ? ` colspan="${o.span}"` : ''}>${esc(o.c).replace(/\n/g, '<br>')}</${tag}>`; };
+  let h = `<div class="pr"><h1>${esc(M.title)}</h1><div class="meta">${M.meta.map(([k, v]) => `<span><b>${esc(k)}:</b> ${esc(v)}</span>`).join('')}</div><p class="note">${esc(M.note)}</p>`;
+  for (const b of M.blocks) {
+    if (b.h2) h += `<h2>${esc(b.h2)}</h2>`; else if (b.h3) h += `<h3>${esc(b.h3)}</h3>`; else if (b.p) h += `<p class="note">${esc(b.p)}</p>`;
+    else if (b.sign) h += `<div class="sign">${b.sign.map(s => `<span>${esc(s)} ______________________</span>`).join('')}</div>`;
+    else h += `<table>${b.head ? `<thead><tr>${b.head.map((c, i) => cell(c, i, b, 'th')).join('')}</tr></thead>` : ''}<tbody>${b.rows.map(r => { let i = 0; return `<tr class="${r.style || ''}">${r.cells.map(c => { const out = cell(c, i, b, 'td'); i += (c && c.span) || 1; return out; }).join('')}</tr>`; }).join('')}</tbody></table>`;
   }
-  html += '</div>';
-  $('#print').innerHTML = html;
+  if (M.photos.length) h += `<div class="att"><h2>Allegato – Scontrini</h2><div class="recgrid">${M.photos.map((p, i) => `<div class="rec">${urls[i] ? `<img src="${urls[i]}" alt="">` : ''}${esc(p.caption)}</div>`).join('')}</div></div>`;
+  return h + '</div>';
+}
+
+async function printReport(from, to, o) {
+  const M = reportModel(from, to, o);
+  const urls = await Promise.all(M.photos.map(p => getPhotoURL(p.id)));
+  $('#print').innerHTML = modelToHTML(M, urls);
   await Promise.all([...$('#print').querySelectorAll('img')].map(i => i.decode ? i.decode().catch(() => {}) : null));
-  const old = document.title; document.title = ('Rendiconto ' + T.name + ' ' + from + (to !== from ? '_' + to : '')).replace(/[^\w\- àèéìòù]/g, '');
+  const old = document.title; document.title = reportFileName(from, to).replace(/\.pdf$/, '');
   setTimeout(() => { try { window.print(); } catch (e) { toast('La stampa non è disponibile qui'); } document.title = old; }, 150);
 }
+const reportFileName = (from, to) => ('Rendiconto ' + T.name + ' ' + from + (to !== from ? '_' + to : '') + '.pdf').replace(/[\\/:*?"<>|]/g, '');
+function loadScript(src) { return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error(src)); document.head.appendChild(s); }); }
+async function loadPdfLib() {
+  if (!window.jspdf) await loadScript('lib/jspdf.umd.min.js');
+  if (!window.jspdf.jsPDF.API.autoTable) await loadScript('lib/jspdf.plugin.autotable.min.js');
+}
+async function pdfReport(from, to, o) {
+  toast('Preparo il PDF…', 1500);
+  try { await loadPdfLib(); } catch (e) { toast('Non riesco a caricare il generatore di PDF: apri l\'app una volta con internet'); return; }
+  const M = reportModel(from, to, o);
+  const {jsPDF} = window.jspdf; const doc = new jsPDF({unit: 'mm', format: 'a4'});
+  // i caratteri base del PDF non hanno €, frecce e virgolette tipografiche
+  const S = t => String(t ?? '').replace(/€/g, 'EUR').replace(/[“”„]/g, '"').replace(/[‘’]/g, "'").replace(/[–—−]/g, '-').replace(/→/g, '->').replace(/≈/g, '~').replace(/[^\x00-\xFF\n]/g, '');
+  const L = 12, W = 186, PH = 297, BOT = 285;
+  let y = 15;
+  const need = h => { if (y + h > BOT) { doc.addPage(); y = 15; } };
+  doc.setFont('helvetica', 'bold'); doc.setFontSize(15); doc.text(S(M.title), L, y); y += 7;
+  doc.setFontSize(8.5);
+  for (let r = 0; r < Math.ceil(M.meta.length / 3); r++) {
+    let hRow = 0;
+    for (let col = 0; col < 3; col++) {
+      const it = M.meta[r * 3 + col]; if (!it) continue;
+      const x = L + col * 62; doc.setFont('helvetica', 'bold'); const k = S(it[0]) + ': '; doc.text(k, x, y);
+      const kw = doc.getTextWidth(k); doc.setFont('helvetica', 'normal');
+      const lines = doc.splitTextToSize(S(it[1]), 60 - kw); doc.text(lines, x + kw, y); hRow = Math.max(hRow, lines.length);
+    }
+    y += 4 * hRow + 0.5;
+  }
+  doc.setFontSize(7.5); doc.setTextColor(60); const nl = doc.splitTextToSize(S(M.note), W); doc.text(nl, L, y + 1); y += nl.length * 3.3 + 3; doc.setTextColor(0);
+  for (const b of M.blocks) {
+    if (b.h2) { need(14); y += 2; doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text(S(b.h2), L, y); doc.setLineWidth(0.5); doc.line(L, y + 1.5, L + W, y + 1.5); y += 6; continue; }
+    if (b.h3) { need(14); doc.setFont('helvetica', 'bold'); doc.setFontSize(9.5); doc.text(S(b.h3), L, y + 1); y += 4; continue; }
+    if (b.p) { doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); const pl = doc.splitTextToSize(S(b.p), W); need(pl.length * 3.3); doc.text(pl, L, y + 1); y += pl.length * 3.3 + 2; continue; }
+    if (b.sign) { need(20); y += 12; doc.setFont('helvetica', 'normal'); doc.setFontSize(9); doc.text(S(b.sign[0]) + ' ______________________', L, y); doc.text(S(b.sign[1]) + ' ______________________', L + W, y, {align: 'right'}); y += 6; continue; }
+    const columnStyles = {}; (b.widths || []).forEach((w, i) => { columnStyles[i] = Object.assign(columnStyles[i] || {}, w ? {cellWidth: w} : {}); }); b.right.forEach(i => { columnStyles[i] = Object.assign(columnStyles[i] || {}, {halign: 'right'}); });
+    doc.autoTable({
+      startY: y, margin: {left: L, right: L, bottom: 12}, theme: 'plain', tableWidth: W,
+      head: b.head ? [b.head.map((c, i) => ({content: S(c), styles: {halign: b.right.includes(i) ? 'right' : 'left'}}))] : undefined,
+      body: b.rows.map(r => r.cells.map(c => (c && typeof c === 'object') ? {content: S(c.c), colSpan: c.span || 1} : S(c))),
+      styles: {fontSize: 7.6, cellPadding: {top: 1.1, bottom: 1.1, left: 1, right: 1}, overflow: 'linebreak', textColor: 0, lineColor: 190, lineWidth: {bottom: 0.1}, valign: 'top'},
+      headStyles: {fontStyle: 'bold', fontSize: 7.2, lineColor: 0, lineWidth: {bottom: 0.35}},
+      columnStyles,
+      didParseCell: data => { if (data.section !== 'body') return; const r = b.rows[data.row.index]; if (r && r.style === 'tot') { data.cell.styles.fontStyle = 'bold'; data.cell.styles.fillColor = 241; data.cell.styles.lineWidth = 0; } if (r && r.style === 'tot2') { data.cell.styles.lineWidth = 0; } },
+    });
+    y = doc.lastAutoTable.finalY + 4;
+  }
+  if (M.photos.length) {
+    doc.addPage(); y = 15; doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.text('Allegato - Scontrini', L, y); doc.setLineWidth(0.5); doc.line(L, y + 1.5, L + W, y + 1.5); y += 6;
+    const bw = 90, bh = 112; let i = 0;
+    for (const p of M.photos) {
+      const blob = await store.get('photos', p.id); if (!blob) continue;
+      const url = await blobToDataURL(blob); const img = await new Promise(r => { const im = new Image(); im.onload = () => r(im); im.onerror = () => r(null); im.src = url; });
+      if (!img) continue;
+      const col = i % 2, row = Math.floor(i / 2) % 2;
+      if (i > 0 && i % 4 === 0) { doc.addPage(); }
+      const x0 = L + col * (bw + 6), y0 = (i < 4 ? y : 15) + row * (bh + 12);
+      const k = Math.min(bw / img.width, bh / img.height); const w = img.width * k, h = img.height * k;
+      doc.addImage(url, 'JPEG', x0 + (bw - w) / 2, y0, w, h);
+      doc.setFont('helvetica', 'normal'); doc.setFontSize(7.5); doc.text(doc.splitTextToSize(S(p.caption), bw), x0, y0 + h + 4);
+      i++;
+    }
+  }
+  const pages = doc.getNumberOfPages();
+  for (let pg = 1; pg <= pages; pg++) { doc.setPage(pg); doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(110); doc.text(S(T.name + (T.code ? ' - pratica ' + T.code : '')), L, PH - 6); doc.text('Pagina ' + pg + ' di ' + pages, L + W, PH - 6, {align: 'right'}); doc.setTextColor(0); }
+  const blob = doc.output('blob');
+  await saveFile(new Blob([blob], {type: 'application/pdf'}), reportFileName(from, to));
+}
+
 function csvCell(v) { v = v == null ? '' : String(v); return /[";\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }
 function exportCSV(from, to) {
   const rec = receiptNumbers(T), R = compute(T).rates, nf = v => v === '' || v == null ? '' : String(r2(v)).replace('.', ',');
