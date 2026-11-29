@@ -160,6 +160,8 @@ function header() {
   if (T) { const n = dayNum(T, todayISO()); hd.hidden = false; hd.textContent = n >= 1 ? 'Giorno ' + n : 'Parte tra ' + (1 - n) + ' gg'; } else hd.hidden = true;
 }
 function go(v) { VIEW = v; document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.v === v)); render(); window.scrollTo(0, 0); }
+$('#hTitle').parentElement.addEventListener('click', () => { if (T) tripForm(T); });
+$('#hTitle').parentElement.style.cursor = 'pointer';
 document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => { if (!T && b.dataset.v !== 'impost') return; go(b.dataset.v); }));
 
 function render() {
@@ -242,11 +244,12 @@ function renderCassa() {
   ${pendingObl.length || pendingAdv.length ? `<section class="card"><h2>Da sistemare</h2>
     ${pendingObl.map(o => `<div class="row between small"><span><b>${esc(o.person)}</b> · quota di “${esc(o.m.desc)}”</span><b>${fmt(o.amount - o.paid, o.cur)}</b></div>`).join('')}
     ${pendingAdv.map(a => `<div class="row between small"><span><b>${esc(a.person)}</b> · ha anticipato “${esc(a.m.desc)}”</span><b>${fmt(a.amount - a.paid, a.cur)}</b></div>`).join('')}
-    <button class="btn sm" id="goPers">Vai a Persone</button></section>` : ''}
+    <div class="grid2"><button class="btn sm primary" id="goRef">Rimborsa</button><button class="btn sm" id="goPers">Vai a Persone</button></div></section>` : ''}
   ${bkWarn}`;
   $('#aExp').onclick = () => expForm(null); $('#aDep').onclick = () => depForm(null); $('#aFx').onclick = () => fxForm(null);
-  $('#aRef').onclick = () => refForm(null); $('#aAdj').onclick = () => countForm(); $('#aEve').onclick = () => eveningSheet(today);
+  $('#aRef').onclick = () => refundSheet(); $('#aAdj').onclick = () => countForm(); $('#aEve').onclick = () => eveningSheet(today);
   if ($('#goPers')) $('#goPers').onclick = () => go('persone');
+  if ($('#goRef')) $('#goRef').onclick = () => refundSheet();
   if ($('#goRates')) $('#goRates').onclick = () => go('impost');
   if ($('#bkNow')) $('#bkNow').onclick = exportBackup;
   if ($('#sDel')) $('#sDel').onclick = () => confirmSheet('Eliminare l\'esempio?', 'Il viaggio di esempio verrà cancellato.', 'Elimina', () => deleteTrip(T.id));
@@ -305,7 +308,7 @@ function stampFields(m) {
 
 // ---------- form SPESA ----------
 function expForm(m) {
-  const isNew = !m; const d = m ? JSON.parse(JSON.stringify(m)) : {type: 'exp', cur: T.lastCur || T.currencies[0], cat: '', excluded: [], refundNow: true, photo: null};
+  const isNew = !m; const d = m ? JSON.parse(JSON.stringify(m)) : {type: 'exp', cur: T.lastCur || T.currencies[0], cat: '', excluded: [], refundNow: T.lastRefundNow !== false, photo: null};
   let photoBlob = null, photoRemoved = false;
   const body = `
     <div class="amount"><input class="inp num" id="fAmt" inputmode="decimal" placeholder="0,00" value="${numIn(d.amount)}" aria-label="Importo"><select class="inp" id="fCur" aria-label="Valuta">${curOptions(d.cur)}</select></div>
@@ -329,6 +332,7 @@ function expForm(m) {
         <div class="row"><input class="inp" id="fExclName" list="dlPeople" placeholder="Nome di chi NON ha partecipato"><button class="btn sm" type="button" id="fExclAdd">Aggiungi</button></div>
         <div class="calc" id="fCalc"></div>
         <label class="check"><input type="checkbox" id="fRefNow" ${d.refundNow !== false ? 'checked' : ''}> Rimborso dato subito in contanti dalla cassa</label>
+        <span class="hint">Se non lo dai subito, resta tra i rimborsi in sospeso: lo paghi dopo con il pulsante Rimborso.</span>
       </div>
     </div>
     ${stampFields(d)}${peopleDatalist()}`;
@@ -346,7 +350,7 @@ function expForm(m) {
       if (who === 'all') d.excluded = [];
       if (d.excluded.length >= T.n) { toast('I non partecipanti sono troppi rispetto al gruppo'); return; }
       d.excluded.forEach(rememberPerson);
-      d.refundNow = s.q('#fRefNow').checked;
+      d.refundNow = s.q('#fRefNow').checked; if (d.excluded.length) T.lastRefundNow = d.refundNow;
       d.date = s.q('#fDate').value || todayISO(); d.time = s.q('#fTime').value || '';
       if (photoBlob) { if (d.photo) await store.del('photos', d.photo); d.photo = uid(); await store.put('photos', photoBlob, d.photo); }
       else if (photoRemoved && d.photo) { await store.del('photos', d.photo); d.photo = null; }
@@ -397,7 +401,7 @@ function expForm(m) {
     s.q('#fExcl').innerHTML = d.excluded.map((p, i) => `<button type="button" class="chip on" data-i="${i}">${esc(p)}<span class="x" aria-label="togli">×</span></button>`).join('') || '<span class="hint">Aggiungi i nomi di chi non ha partecipato.</span>';
     s.q('#fExcl').querySelectorAll('[data-i]').forEach(b => b.onclick = () => { d.excluded.splice(+b.dataset.i, 1); drawWho(); });
     const amt = parseNum(s.q('#fAmt').value), k = d.excluded.length, part = T.n - k;
-    s.q('#fCalc').innerHTML = k && amt > 0 && part > 0 ? `Hanno partecipato in <b>${part}</b> su ${T.n}. A ciascun non partecipante spettano <b>${fmt(r2(amt / part), s.q('#fCur').value)}</b> (costo diviso per chi ha partecipato).` : 'La quota di rimborso si calcola quando inserisci importo e nomi.';
+    s.q('#fCalc').innerHTML = k && amt > 0 && part > 0 ? `Importo = quanto ha pagato davvero la cassa per chi c'era. Hanno partecipato in <b>${part}</b> su ${T.n}. A ciascun non partecipante spettano <b>${fmt(r2(amt / part), s.q('#fCur').value)}</b> (costo diviso per chi ha partecipato).` : 'Come importo scrivi quanto ha pagato davvero la cassa per chi ha partecipato. La quota di rimborso si calcola da sola.';
   };
   s.q('#fWho').querySelectorAll('button').forEach(b => b.onclick = () => { who = b.dataset.w; drawWho(); });
   const addExcl = () => { const v = s.q('#fExclName').value.trim(); if (v && !d.excluded.includes(v)) d.excluded.push(v); s.q('#fExclName').value = ''; drawWho(); s.q('#fExclName').focus(); };
@@ -492,6 +496,35 @@ function refForm(m, preset) {
   fill(true);
 }
 
+// ---------- RIMBORSI GUIDATI ----------
+function pendingList(c) { return [...c.obligations.map(o => ({...o, kind: 'obl'})), ...c.advances.map(a => ({...a, kind: 'adv'}))]; }
+function refundSheet(onlyPerson) {
+  const s = sheet(onlyPerson ? 'Rimborsi a ' + onlyPerson : 'Rimborsi', '', [
+    {label: 'Rimborso libero', cls: 'ghost', onClick: c => { c(); refForm(null, onlyPerson ? {person: onlyPerson} : null); }},
+    {label: 'Chiudi', cls: 'primary', onClick: c => c()}]);
+  const draw = () => {
+    const c = compute(T);
+    const all = pendingList(c).filter(o => !onlyPerson || o.person === onlyPerson);
+    const pend = all.filter(o => o.amount - o.paid > 0.004), done = all.filter(o => o.amount - o.paid <= 0.004);
+    const persons = [...new Set(pend.map(o => o.person))].sort((a, b) => a.localeCompare(b));
+    let h = `<p class="muted small" style="margin:0">Tocca “Paga” quando consegni i contanti: l'importo esce dalla cassa e il rimborso resta registrato come pagato, collegato al suo evento.</p>`;
+    h += persons.length ? persons.map((p, pi) => {
+      const items = pend.filter(o => o.person === p); const tot = {}; items.forEach(o => tot[o.cur] = (tot[o.cur] || 0) + o.amount - o.paid);
+      return `<div class="card"><div class="row between"><b>${esc(p)}</b><b>${multi(tot)}</b></div>${items.map(o => `<div class="row between small"><span style="min-width:0">${o.kind === 'adv' ? 'Ha anticipato' : 'Quota di'} “${esc(o.m.desc)}” <span class="muted">${dmy(o.m.date)}</span></span><button class="btn sm" data-k="${pend.indexOf(o)}">Paga ${fmt(o.amount - o.paid, o.cur)}</button></div>`).join('')}${items.length > 1 ? `<button class="btn primary sm" data-all="${pi}">Paga tutto a ${esc(p)}</button>` : ''}</div>`;
+    }).join('') : '<div class="empty card"><span>Nessun rimborso in sospeso.</span></div>';
+    if (done.length) h += `<div class="card"><div class="eyebrow">Già rimborsati</div>${done.map(o => { const refs = T.movs.filter(r => r.type === 'ref' && r.expId === o.m.id && r.person === o.person).sort(byTime); const last = refs[refs.length - 1]; return `<div class="row between small muted"><span>${esc(o.person)} · “${esc(o.m.desc)}”</span><span>${fmt(o.amount, o.cur)}${last ? ' · ' + dmy(last.date) + ' ' + (last.time || '') : ''}</span></div>`; }).join('')}</div>`;
+    s.q('.sb').innerHTML = h;
+    s.el.querySelectorAll('[data-k]').forEach(b => b.onclick = async () => { await payOut([pend[+b.dataset.k]]); draw(); });
+    s.el.querySelectorAll('[data-all]').forEach(b => b.onclick = async () => { const p = persons[+b.dataset.all]; await payOut(pend.filter(o => o.person === p)); draw(); });
+  };
+  draw();
+}
+async function payOut(list) {
+  const d = todayISO(), t = nowTime(); const tot = {};
+  for (const o of list) { const a = r2(o.amount - o.paid); tot[o.cur] = (tot[o.cur] || 0) + a; T.movs.push({id: uid(), seq: nextSeq(), type: 'ref', kind: o.kind, auto: false, person: o.person, amount: a, cur: o.cur, expId: o.m.id, date: d, time: t}); }
+  await saveTrip(); render(); toast('Pagati ' + multi(tot) + ' a ' + list[0].person + ' dalla cassa');
+}
+
 // ---------- RETTIFICA / CONTA CASSA ----------
 function adjForm(m) {
   const d = {...m};
@@ -525,6 +558,7 @@ function eveningSheet(date) {
     <div class="card"><div class="eyebrow">Spese del giorno</div>${exps.length ? `<div class="scroll"><table class="t"><tbody>${exps.map(m => `<tr><td>${esc(m.desc)}<div class="muted small">${esc(m.cat)}${m.paidBy ? ' · pagato da ' + esc(m.paidBy) : ''}${(m.excluded || []).length ? ' · senza ' + esc(m.excluded.join(', ')) : ''}${rec[m.id] ? ' · ' + rec[m.id] : ''}</div></td><td class="r"><b>${fmt(m.amount, m.cur)}</b></td></tr>`).join('')}</tbody></table></div>
       <dl class="kv"><dt>Totale del giorno</dt><dd>${multi(sp)}</dd>${Object.keys(byCat).map(k => { const [cat, cur] = k.split('|'); return `<dt>· ${esc(cat)}</dt><dd>${fmt(byCat[k], cur)}</dd>`; }).join('')}</dl>` : '<span class="muted">Nessuna spesa in questo giorno.</span>'}</div>
     <div class="card"><div class="eyebrow">Altri movimenti di cassa</div>${dm.filter(m => m.type !== 'exp').map(m => `<div class="row between small"><span>${esc(TYPE_LABEL[m.type])}${m.person ? ' a ' + esc(m.person) : ''}${m.type === 'fx' ? ' ' + fmt(m.fromAmt, m.fromCur) + ' → ' + fmt(m.toAmt, m.toCur) : ''}</span><b>${m.type === 'fx' ? '' : fmt(m.amount, m.cur)}</b></div>`).join('') || '<span class="muted small">Nessuno.</span>'}</div>
+    ${(() => { const pend = pendingList(c).filter(o => o.amount - o.paid > 0.004); return `<div class="card"><div class="eyebrow">Rimborsi ancora da dare</div>${pend.length ? pend.map(o => `<div class="row between small"><span><b>${esc(o.person)}</b> · ${o.kind === 'adv' ? 'anticipo' : 'quota'} “${esc(o.m.desc)}” <span class="muted">${dmy(o.m.date)}</span></span><b>${fmt(o.amount - o.paid, o.cur)}</b></div>`).join('') + `<div class="row between small"><span>Totale da dare</span><b>${multi(pend.reduce((a, o) => (a[o.cur] = (a[o.cur] || 0) + o.amount - o.paid, a), {}))}</b></div>` : '<span class="muted small">Nessuno: tutti i rimborsi sono stati pagati.</span>'}</div>`; })()}
     <div class="card"><div class="eyebrow">Dall'inizio del viaggio</div><dl class="kv"><dt>Progressivo spese</dt><dd>${multi(c.spent, '<br>')}</dd><dt>Spese in euro</dt><dd>≈ ${fmt(c.spentEUR.s, '€')}</dd><dt>A testa (chi ha fatto tutto)</dt><dd>≈ ${fmt(c.fullCostEUR, '€')}</dd><dt>Resterebbe a testa</dt><dd>≈ ${fmt(c.share, '€')}</dd></dl></div>
     <button class="btn" type="button" id="eCopy">Copia il resoconto come testo</button>`;
   };
@@ -538,7 +572,7 @@ function eveningSheet(date) {
 function eveningText(date) {
   const c = compute(T, date); const exps = T.movs.filter(m => m.date === date && m.type === 'exp').sort(byTime); const sp = {}; exps.forEach(m => sp[m.cur] = (sp[m.cur] || 0) + m.amount);
   const n = dayNum(T, date);
-  return [`${T.name} – ${n >= 1 ? 'Giorno ' + n + ', ' : ''}${longDate(date)}`, '', 'Spese di oggi:', ...exps.map(m => `• ${m.desc}: ${fmt(m.amount, m.cur)}`), `Totale oggi: ${multi(sp)}`, '', `Progressivo spese: ${multi(c.spent)} (≈ ${fmt(c.spentEUR.s, '€')})`, `In cassa: ${multi(c.cash)} (≈ ${fmt(c.cashEUR.s, '€')})`].join('\n');
+  return [`${T.name} – ${n >= 1 ? 'Giorno ' + n + ', ' : ''}${longDate(date)}`, '', 'Spese di oggi:', ...exps.map(m => `• ${m.desc}: ${fmt(m.amount, m.cur)}`), `Totale oggi: ${multi(sp)}`, '', `Progressivo spese: ${multi(c.spent)} (≈ ${fmt(c.spentEUR.s, '€')})`, `In cassa: ${multi(c.cash)} (≈ ${fmt(c.cashEUR.s, '€')})`, ...(() => { const pend = pendingList(c).filter(o => o.amount - o.paid > 0.004); return pend.length ? ['', 'Rimborsi ancora da dare:', ...pend.map(o => `• ${o.person}: ${fmt(o.amount - o.paid, o.cur)} (${o.m.desc})`)] : []; })()].join('\n');
 }
 
 // ---------- PERSONE ----------
@@ -560,7 +594,7 @@ function renderPersone() {
    <dl class="kv"><dt>Valore in cassa</dt><dd>≈ ${fmt(c.cashEUR.s, '€')}</dd><dt>Crediti delle persone</dt><dd>≈ ${fmt(c.creditsEUR, '€')}</dd><dt>Quota uguale a testa</dt><dd>≈ ${fmt(c.share, '€')}</dd>
    ${names.filter(n => Math.abs(c.people[n].creditEUR) > 0.004).map(n => `<dt>${esc(n)}</dt><dd>≈ ${fmt(c.share + c.people[n].creditEUR, '€')}</dd>`).join('')}</dl>
    ${c.cashEUR.ok ? '' : '<div class="warnbox">Manca il tasso di cambio di qualche valuta: aggiungilo in Viaggio.</div>'}</div>`;
-  document.querySelectorAll('[data-pay]').forEach(b => b.onclick = () => refForm(null, {person: b.dataset.pay}));
+  document.querySelectorAll('[data-pay]').forEach(b => b.onclick = () => refundSheet(b.dataset.pay));
 }
 
 // ---------- STAMPA ----------
@@ -609,7 +643,7 @@ async function printReport(from, to, o) {
     if (!dm.length) continue;
     const body = rows(dm);
     html += `<div class="day"><h2>${n >= 1 ? 'Giorno ' + n + ' – ' : ''}${longDate(d)}</h2><table><thead><tr><th>Ora</th><th>Rif.</th><th>Categoria</th><th>Descrizione e luogo</th><th>Note</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th></tr></thead><tbody>${body || '<tr><td colspan="8" class="note">Nessun movimento.</td></tr>'}
-    ${sumLine('Spese del giorno', sp, 'tot')}${sumLine('Progressivo spese al ' + dmy(d), cd.spent, 'tot2')}<tr class="tot2"><td colspan="5">Saldo di cassa a fine giornata</td><td class="r" colspan="2">${curList(cd.cash).map(k => fmt(cd.cash[k], k)).join('<br>') || fmt(0, 'EUR')}</td><td class="r">${fmt(cd.cashEUR.s)}</td></tr></tbody></table></div>`;
+    ${sumLine('Spese del giorno', sp, 'tot')}${sumLine('Progressivo spese al ' + dmy(d), cd.spent, 'tot2')}<tr class="tot2"><td colspan="5">Saldo di cassa a fine giornata</td><td class="r" colspan="2">${curList(cd.cash).map(k => fmt(cd.cash[k], k)).join('<br>') || fmt(0, 'EUR')}</td><td class="r">${fmt(cd.cashEUR.s)}</td></tr>${(() => { const pend = pendingList(cd).filter(o => o.amount - o.paid > 0.004); return pend.length ? `<tr class="tot2"><td colspan="5">Rimborsi ancora da dare a fine giornata: ${pend.map(o => esc(o.person) + ' (“' + esc(o.m.desc) + '”)').join(', ')}</td><td class="r" colspan="2">${multi(pend.reduce((a, o) => (a[o.cur] = (a[o.cur] || 0) + o.amount - o.paid, a), {}), '<br>')}</td><td></td></tr>` : ''; })()}</tbody></table></div>`;
   }
   const inRange = T.movs.filter(m => m.date >= from && m.date <= to);
   if (o.cat) {
