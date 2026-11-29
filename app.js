@@ -605,7 +605,7 @@ function renderStampa() {
    <div class="chips"><button class="chip" type="button" id="pAll">Tutto il viaggio</button><button class="chip" type="button" id="pToday">Solo oggi</button><button class="chip" type="button" id="pUntil">Fino a oggi</button></div>
    <label class="check"><input type="checkbox" id="pCash" checked> Includi versamenti, cambi e rimborsi</label>
    <label class="check"><input type="checkbox" id="pCat" checked> Riepilogo per categoria</label>
-   <label class="check"><input type="checkbox" id="pClose"> Ripartizione finale tra i partecipanti</label>
+   <label class="check"><input type="checkbox" id="pClose" checked> Nella chiusura, dettaglio per chi ha crediti</label>
    <label class="check"><input type="checkbox" id="pPhotos" checked> Allegato con le foto degli scontrini</label>
    <button class="btn primary big" id="pPrint">Crea il PDF</button>
    <span class="hint">Si apre la stampa del telefono: come stampante scegli “Salva come PDF”.</span></div>
@@ -618,45 +618,71 @@ function renderStampa() {
   $('#pCsv').onclick = () => { const [a, b] = range(); exportCSV(a, b); };
 }
 async function printReport(from, to, o) {
-  const rec = receiptNumbers(T), cAll = compute(T), R = cAll.rates;
+  const rec = receiptNumbers(T), R = compute(T).rates;
   const eurS = (v, c) => R[c] != null ? fmt(v * R[c]) : '–';
+  const sumE = obj => Object.keys(obj).reduce((s, c) => s + (R[c] != null ? obj[c] * R[c] : 0), 0);
+  const accum = (list, f = m => m.amount) => list.reduce((a, m) => (a[m.cur] = (a[m.cur] || 0) + f(m), a), {});
+  const multiBr = obj => curList(obj).map(k => fmt(obj[k], k)).join('<br>') || fmt(0, 'EUR');
   const days = tripDays(T).filter(d => d >= from && d <= to);
-  const rows = (dm) => dm.map(m => {
-    if (m.type === 'exp') {
-      const notes = [m.paidBy && 'Pagato da ' + m.paidBy + ' (fuori cassa)', (m.excluded || []).length && 'Non partecipanti: ' + m.excluded.join(', ') + ' (quota ' + fmt(expShare(T, m), m.cur) + ' cad.)', !m.photo && ('Senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : ''))].filter(Boolean).join('. ');
-      return `<tr><td>${esc(m.time || '')}</td><td>${rec[m.id] || '–'}</td><td>${esc(m.cat)}</td><td>${esc(m.desc)}${m.place ? ' – ' + esc(m.place) : ''}</td><td class="note">${esc(notes)}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td></tr>`;
-    }
-    if (!o.cash) return '';
-    if (m.type === 'dep') return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Versamento</i></td><td>${m.who ? 'Da ' + esc(m.who) : 'Gruppo' + (m.perHead ? ' (' + T.n + ' × ' + fmt(m.perHead, m.cur) + ')' : '')}</td><td class="note">${esc(m.note || '')}</td><td class="r">+${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r"></td></tr>`;
-    if (m.type === 'fx') return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Cambio</i></td><td>${fmt(m.fromAmt, m.fromCur)} → ${fmt(m.toAmt, m.toCur)}</td><td class="note">Tasso 1 ${esc(m.fromCur)} = ${NF.format(m.toAmt / m.fromAmt)} ${esc(m.toCur)}${m.note ? '. ' + esc(m.note) : ''}</td><td class="r"></td><td></td><td class="r"></td></tr>`;
-    if (m.type === 'ref') { const e = T.movs.find(x => x.id === m.expId); return `<tr><td>${esc(m.time || '')}</td><td>${e && rec[e.id] ? rec[e.id] : ''}</td><td><i>Rimborso</i></td><td>A ${esc(m.person)}${e ? ' – ' + (m.kind === 'adv' ? 'anticipo di “' : 'quota di “') + esc(e.desc) + '” del ' + dmy(e.date) : ''}</td><td class="note">${esc(m.note || '')}</td><td class="r">−${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r"></td></tr>`; }
-    if (m.type === 'adj') return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Rettifica</i></td><td>Differenza al conteggio cassa</td><td class="note">${esc(m.note || '')}</td><td class="r">${m.amount >= 0 ? '+' : '−'}${fmt(Math.abs(m.amount))}</td><td>${esc(m.cur)}</td><td class="r"></td></tr>`;
-    return '';
-  }).join('');
-  const sumLine = (label, o2, cls) => `<tr class="${cls}"><td colspan="5">${label}</td><td class="r" colspan="2">${curList(o2).map(k => fmt(o2[k], k)).join('<br>') || fmt(0, 'EUR')}</td><td class="r">${(() => { let s = 0; for (const k in o2) if (R[k] != null) s += o2[k] * R[k]; return fmt(s); })()}</td></tr>`;
-  let html = `<div class="pr"><h1>Rendiconto cassa comune</h1><div class="meta"><span><b>Viaggio:</b> ${esc(T.name)}</span><span><b>Pratica:</b> ${esc(T.code || '–')}</span><span><b>Coordinatore:</b> ${esc(T.coordinator || '–')}</span><span><b>Periodo:</b> ${dmy(from)} – ${dmy(to)}</span><span><b>Partecipanti:</b> ${T.n}</span><span><b>Stampato il:</b> ${dmy(todayISO())}</span></div>
-  <p class="note">Importi nella valuta di spesa. Controvalore in euro al cambio medio del viaggio: ${Object.keys(R).filter(k => k !== 'EUR').map(k => '1 ' + k + ' = ' + R[k].toFixed(5).replace('.', ',') + ' €').join('; ') || 'solo euro'}. Rif. = numero dello scontrino in allegato.</p>`;
+  const inRange = T.movs.filter(m => m.date >= from && m.date <= to).sort(byTime);
+  const q0 = T.movs.filter(m => m.type === 'dep' && !m.who && m.perHead).sort(byTime)[0];
+  const descOf = id => { const e = T.movs.find(x => x.id === id); return e ? '“' + esc(e.desc) + '” del ' + dmy(e.date) : ''; };
+  let html = `<div class="pr"><h1>Rendiconto cassa comune</h1><div class="meta">
+    <span><b>Viaggio / Destinazione:</b> ${esc(T.name)}</span><span><b>Periodo:</b> ${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</span><span><b>Pratica:</b> ${esc(T.code || '–')}</span>
+    <span><b>Coordinatore:</b> ${esc(T.coordinator || '–')}</span><span><b>Cassiere:</b> ${esc(T.cashier || T.coordinator || '–')}</span><span><b>Estratto:</b> ${dmy(from)} – ${dmy(to)}</span>
+    <span><b>Numero partecipanti:</b> ${T.n}</span><span><b>Quota iniziale pro capite:</b> ${q0 ? fmt(q0.perHead, q0.cur) : '–'}</span><span><b>Stampato il:</b> ${dmy(todayISO())}</span></div>
+  <p class="note">Importi nella valuta in cui sono stati pagati. Controvalore in euro al cambio medio del viaggio: ${Object.keys(R).filter(k => k !== 'EUR').map(k => '1 ' + k + ' = ' + R[k].toFixed(5).replace('.', ',') + ' €').join('; ') || 'solo euro'}. Rif. = numero dello scontrino in allegato.</p>`;
+  // 1. Versamenti
+  const deps = inRange.filter(m => m.type === 'dep'); const depTot = accum(deps);
+  html += `<h2>1. Versamenti (entrate)</h2><table><thead><tr><th>Data</th><th>Partecipante / Causale</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th><th>Note</th></tr></thead><tbody>
+    ${deps.map(m => `<tr><td>${dmy(m.date)}</td><td>${m.who ? esc(m.who) : 'Tutti' + (m.perHead ? ' (quota ' + fmt(m.perHead) + ' × ' + T.n + ')' : '')}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td class="note">${esc(m.note || '')}</td></tr>`).join('') || '<tr><td colspan="6" class="note">Nessun versamento nel periodo.</td></tr>'}
+    <tr class="tot"><td colspan="2">Totale entrate</td><td class="r" colspan="2">${multiBr(depTot)}</td><td class="r">${fmt(sumE(depTot))}</td><td></td></tr></tbody></table>`;
+  const fxs = inRange.filter(m => m.type === 'fx');
+  if (o.cash && fxs.length) html += `<h2>Cambi valuta</h2><table><thead><tr><th>Data</th><th class="r">Dato</th><th class="r">Ricevuto</th><th>Tasso</th><th>Note</th></tr></thead><tbody>${fxs.map(m => `<tr><td>${dmy(m.date)}</td><td class="r">${fmt(m.fromAmt, m.fromCur)}</td><td class="r">${fmt(m.toAmt, m.toCur)}</td><td>1 ${esc(m.fromCur)} = ${NF.format(m.toAmt / m.fromAmt)} ${esc(m.toCur)}</td><td class="note">${esc(m.note || '')}</td></tr>`).join('')}</tbody></table>`;
+  // 2. Registro spese
+  html += `<h2>2. Registro spese (uscite), giorno per giorno</h2>`;
   for (const d of days) {
-    const dm = T.movs.filter(m => m.date === d).sort(byTime);
-    const sp = {}; dm.filter(m => m.type === 'exp').forEach(m => sp[m.cur] = (sp[m.cur] || 0) + m.amount);
-    const cd = compute(T, d); const n = dayNum(T, d);
+    const dm = T.movs.filter(m => m.date === d && (m.type === 'exp' || (o.cash && (m.type === 'ref' || m.type === 'adj')))).sort(byTime);
     if (!dm.length) continue;
-    const body = rows(dm);
-    html += `<div class="day"><h2>${n >= 1 ? 'Giorno ' + n + ' – ' : ''}${longDate(d)}</h2><table><thead><tr><th>Ora</th><th>Rif.</th><th>Categoria</th><th>Descrizione e luogo</th><th>Note</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th></tr></thead><tbody>${body || '<tr><td colspan="8" class="note">Nessun movimento.</td></tr>'}
-    ${sumLine('Spese del giorno', sp, 'tot')}${sumLine('Progressivo spese al ' + dmy(d), cd.spent, 'tot2')}<tr class="tot2"><td colspan="5">Saldo di cassa a fine giornata</td><td class="r" colspan="2">${curList(cd.cash).map(k => fmt(cd.cash[k], k)).join('<br>') || fmt(0, 'EUR')}</td><td class="r">${fmt(cd.cashEUR.s)}</td></tr>${(() => { const pend = pendingList(cd).filter(o => o.amount - o.paid > 0.004); return pend.length ? `<tr class="tot2"><td colspan="5">Rimborsi ancora da dare a fine giornata: ${pend.map(o => esc(o.person) + ' (“' + esc(o.m.desc) + '”)').join(', ')}</td><td class="r" colspan="2">${multi(pend.reduce((a, o) => (a[o.cur] = (a[o.cur] || 0) + o.amount - o.paid, a), {}), '<br>')}</td><td></td></tr>` : ''; })()}</tbody></table></div>`;
+    const sp = accum(dm.filter(m => m.type === 'exp')); const cd = compute(T, d); const n = dayNum(T, d);
+    const rows = dm.map(m => {
+      if (m.type === 'exp') {
+        const k = (m.excluded || []).length; const notes = [esc(m.cat), !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + esc(m.noReceipt) : '')].filter(Boolean).join(' · ');
+        return `<tr><td>${esc(m.time || '')}</td><td>${rec[m.id] || '–'}</td><td><b>${esc(m.desc)}</b>${m.place ? ' – ' + esc(m.place) : ''}<div class="note">${notes}</div></td><td>${m.paidBy ? esc(m.paidBy) + '<div class="note">fuori cassa</div>' : 'Cassa'}</td><td>${k ? 'Esclusi: ' + esc(m.excluded.join(', ')) : 'Tutti'}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td class="r">${fmt(T.n - k > 0 ? m.amount / (T.n - k) : 0)}</td></tr>`;
+      }
+      if (m.type === 'ref') return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Rimborso a ${esc(m.person)}</i><div class="note">${m.kind === 'adv' ? 'anticipo di ' : 'quota di '}${descOf(m.expId)}${m.note ? ' · ' + esc(m.note) : ''}</div></td><td>Cassa</td><td>${esc(m.person)}</td><td class="r">${fmt(m.amount)}</td><td>${esc(m.cur)}</td><td class="r">${eurS(m.amount, m.cur)}</td><td></td></tr>`;
+      return `<tr><td>${esc(m.time || '')}</td><td></td><td><i>Rettifica dopo conteggio</i><div class="note">${esc(m.note || '')}</div></td><td>Cassa</td><td></td><td class="r">${m.amount >= 0 ? '+' : '−'}${fmt(Math.abs(m.amount))}</td><td>${esc(m.cur)}</td><td></td><td></td></tr>`;
+    }).join('');
+    const pend = pendingList(cd).filter(x => x.amount - x.paid > 0.004);
+    html += `<div class="day"><h3>${n >= 1 ? 'Giorno ' + n + ' – ' : ''}${longDate(d)}</h3><table><thead><tr><th>Ora</th><th>Rif.</th><th>Descrizione / Voce</th><th>Pagato da</th><th>Partecipanti</th><th class="r">Importo</th><th>Val.</th><th class="r">€</th><th class="r">Quota/testa</th></tr></thead><tbody>${rows}
+      <tr class="tot"><td colspan="5">Totale uscite del giorno</td><td class="r" colspan="2">${multiBr(sp)}</td><td class="r">${fmt(sumE(sp))}</td><td></td></tr>
+      <tr class="tot2"><td colspan="5">Progressivo spese al ${dmy(d)}</td><td class="r" colspan="2">${multiBr(cd.spent)}</td><td class="r">${fmt(sumE(cd.spent))}</td><td></td></tr>
+      <tr class="tot2"><td colspan="5">Saldo di cassa a fine giornata</td><td class="r" colspan="2">${multiBr(cd.cash)}</td><td class="r">${fmt(cd.cashEUR.s)}</td><td></td></tr>
+      ${pend.length ? `<tr class="tot2"><td colspan="5">Rimborsi ancora da dare: ${pend.map(x => esc(x.person) + ' (“' + esc(x.m.desc) + '”)').join(', ')}</td><td class="r" colspan="2">${multiBr(accum(pend, x => x.amount - x.paid))}</td><td></td><td></td></tr>` : ''}</tbody></table></div>`;
   }
-  const inRange = T.movs.filter(m => m.date >= from && m.date <= to);
+  const expsR = inRange.filter(m => m.type === 'exp'); const expTot = accum(expsR);
+  html += `<table><tbody><tr class="tot"><td>Totale uscite del periodo ${dmy(from)} – ${dmy(to)}</td><td class="r">${multiBr(expTot)}</td><td class="r">${fmt(sumE(expTot))} €</td></tr></tbody></table>`;
   if (o.cat) {
-    const cat = {}; inRange.filter(m => m.type === 'exp').forEach(m => { cat[m.cat] = cat[m.cat] || {}; cat[m.cat][m.cur] = (cat[m.cat][m.cur] || 0) + m.amount; });
-    const tot = {}; inRange.filter(m => m.type === 'exp').forEach(m => tot[m.cur] = (tot[m.cur] || 0) + m.amount);
-    html += `<h2>Riepilogo per categoria (${dmy(from)} – ${dmy(to)})</h2><table><thead><tr><th>Categoria</th><th class="r">Importi</th><th class="r">€</th></tr></thead><tbody>${Object.keys(cat).sort().map(k => `<tr><td>${esc(k)}</td><td class="r">${curList(cat[k]).map(c => fmt(cat[k][c], c)).join('<br>')}</td><td class="r">${fmt(Object.keys(cat[k]).reduce((s, c) => s + (R[c] != null ? cat[k][c] * R[c] : 0), 0))}</td></tr>`).join('')}<tr class="tot"><td>Totale</td><td class="r">${curList(tot).map(c => fmt(tot[c], c)).join('<br>')}</td><td class="r">${fmt(Object.keys(tot).reduce((s, c) => s + (R[c] != null ? tot[c] * R[c] : 0), 0))}</td></tr></tbody></table>`;
+    const cat = {}; expsR.forEach(m => { cat[m.cat] = cat[m.cat] || {}; cat[m.cat][m.cur] = (cat[m.cat][m.cur] || 0) + m.amount; });
+    html += `<h2>Spese per categoria</h2><table><thead><tr><th>Categoria</th><th class="r">Importi</th><th class="r">€</th></tr></thead><tbody>${Object.keys(cat).sort().map(k => `<tr><td>${esc(k)}</td><td class="r">${multiBr(cat[k])}</td><td class="r">${fmt(sumE(cat[k]))}</td></tr>`).join('')}</tbody></table>`;
   }
-  if (o.close) {
-    const c = compute(T, to); const names = Object.keys(c.people).filter(n => Math.abs(c.people[n].creditEUR) > 0.004);
-    html += `<h2>Ripartizione finale al ${dmy(to)}</h2><table><tbody><tr><td>Valore in cassa</td><td class="r">${multi(c.cash, '<br>')}</td><td class="r">${fmt(c.cashEUR.s)} €</td></tr><tr><td>Crediti personali (rimborsi e anticipi non ancora saldati, versamenti personali)</td><td></td><td class="r">${fmt(c.creditsEUR)} €</td></tr><tr class="tot"><td>Quota uguale per ciascuno dei ${T.n} partecipanti</td><td></td><td class="r">${fmt(c.share)} €</td></tr>${names.map(n => `<tr><td>${esc(n)}: quota + credito</td><td class="r">${multi(c.people[n].credit, '<br>')}</td><td class="r">${fmt(c.share + c.people[n].creditEUR)} €</td></tr>`).join('')}</tbody></table>`;
-  }
-  html += `<div class="sign"><span>Data ______________</span><span>Firma del coordinatore ______________________</span></div>`;
-  const photos = o.photos ? inRange.filter(m => m.type === 'exp' && m.photo).sort(byTime) : [];
+  // 3. Riepilogo e chiusura
+  const c = compute(T, to);
+  const adv = accum(c.movs.filter(m => m.type === 'exp' && m.paidBy)); const refs = accum(c.movs.filter(m => m.type === 'ref')); const adj = accum(c.movs.filter(m => m.type === 'adj'));
+  const names = Object.keys(c.people).filter(nm => Math.abs(c.people[nm].creditEUR) > 0.004).sort();
+  html += `<h2>3. Riepilogo e chiusura cassa al ${dmy(to)}</h2><table><tbody>
+    <tr><td>Totale versato in cassa</td><td class="r">${multiBr(c.deposits)}</td><td class="r">${fmt(sumE(c.deposits))} €</td></tr>
+    <tr><td>Totale spese comuni</td><td class="r">${multiBr(c.spent)}</td><td class="r">${fmt(c.spentEUR.s)} €</td></tr>
+    ${curList(adv).length ? `<tr><td class="note">di cui pagate da partecipanti con mezzi propri (fuori cassa)</td><td class="r">${multiBr(adv)}</td><td class="r">${fmt(sumE(adv))} €</td></tr>` : ''}
+    ${curList(refs).length ? `<tr><td>Rimborsi pagati dalla cassa</td><td class="r">${multiBr(refs)}</td><td class="r">${fmt(sumE(refs))} €</td></tr>` : ''}
+    ${curList(adj).length ? `<tr><td>Rettifiche dopo conteggio</td><td class="r">${multiBr(adj)}</td><td class="r">${fmt(sumE(adj))} €</td></tr>` : ''}
+    <tr class="tot"><td>Saldo residuo in cassa</td><td class="r">${multiBr(c.cash)}</td><td class="r">${fmt(c.cashEUR.s)} €</td></tr>
+    ${names.length ? `<tr><td>Crediti personali ancora aperti (rimborsi e anticipi da saldare, versamenti personali)</td><td></td><td class="r">${fmt(c.creditsEUR)} €</td></tr>` : ''}
+    <tr class="tot"><td>Resto pro capite a fine viaggio (${names.length ? 'saldo − crediti' : 'saldo'}, diviso ${T.n})</td><td></td><td class="r">${fmt(c.share)} €</td></tr>
+    ${o.close ? names.map(nm => `<tr><td>${esc(nm)}: resto pro capite + suo credito ${multi(c.people[nm].credit)}</td><td></td><td class="r">${fmt(c.share + c.people[nm].creditEUR)} €</td></tr>`).join('') : ''}
+  </tbody></table><p class="note">Saldo e resto in euro calcolati al cambio medio del viaggio; la valuta locale avanzata va convertita al cambio effettivo.${missingRates(c).length ? ' <b>Attenzione: manca il tasso di cambio di ' + missingRates(c).join(', ') + ', quindi i valori in euro sono incompleti.</b>' : ''}</p>`;
+  html += `<div class="sign"><span>Il coordinatore ______________________</span><span>Il cassiere ______________________</span></div>`;
+  const photos = o.photos ? expsR.filter(m => m.photo) : [];
   if (photos.length) {
     const urls = await Promise.all(photos.map(m => getPhotoURL(m.photo)));
     html += `<div class="att"><h2>Allegato – Scontrini</h2><div class="recgrid">${photos.map((m, i) => `<div class="rec">${urls[i] ? `<img src="${urls[i]}" alt="">` : ''}<b>${rec[m.id]}</b> · Giorno ${dayNum(T, m.date)} (${dmy(m.date)}) · ${esc(m.desc)} · ${fmt(m.amount, m.cur)}</div>`).join('')}</div></div>`;
@@ -711,7 +737,7 @@ function renderImpost() {
   if (!T) { render(); return; }
   const R = rateInfo(T);
   $('#main').innerHTML = `<div class="card"><div class="row between"><h2>${esc(T.name)}</h2><button class="btn sm" id="iEdit">Modifica</button></div>
-    <dl class="kv"><dt>Codice pratica</dt><dd>${esc(T.code || '–')}</dd><dt>Coordinatore</dt><dd>${esc(T.coordinator || '–')}</dd><dt>Date</dt><dd>${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</dd><dt>Partecipanti, te compreso</dt><dd>${T.n}</dd></dl></div>
+    <dl class="kv"><dt>Codice pratica</dt><dd>${esc(T.code || '–')}</dd><dt>Coordinatore</dt><dd>${esc(T.coordinator || '–')}</dd><dt>Cassiere</dt><dd>${esc(T.cashier || '–')}</dd><dt>Date</dt><dd>${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</dd><dt>Partecipanti, te compreso</dt><dd>${T.n}</dd></dl></div>
   <div class="card"><h2>Valute e cambio medio</h2>
     ${T.currencies.map(c => `<div class="row between"><b>${esc(c)}</b>${c === 'EUR' ? '<span class="muted small">valuta base</span>' : `<span class="small">${R[c] ? '1 ' + esc(c) + ' = ' + R[c].toFixed(5).replace('.', ',') + ' €' + (T.rates[c] ? ' <span class="pill gold">a mano</span>' : '') : '<span class="pill gold">nessun cambio</span>'} <button class="btn sm ghost" data-rate="${esc(c)}">Tasso</button></span>`}</div>`).join('')}
     <span class="hint">Il cambio medio si calcola dai cambi registrati. Serve per il controvalore in euro.</span>
@@ -739,13 +765,14 @@ function tripForm(t) {
   const isNew = !t; const d = t ? {...t} : newTrip();
   const s = sheet(isNew ? 'Nuovo viaggio' : 'Dati del viaggio', `<label class="f">Nome del viaggio<input class="inp" id="tName" value="${isNew ? '' : esc(d.name)}" placeholder="es. Nepal – Trekking Annapurna"></label>
     <div class="grid2"><label class="f">Codice pratica<input class="inp" id="tCode" value="${esc(d.code)}"></label><label class="f">Coordinatore<input class="inp" id="tCoord" value="${esc(d.coordinator)}"></label></div>
+    <label class="f">Cassiere (se diverso dal coordinatore)<input class="inp" id="tCash" value="${esc(d.cashier || '')}"></label>
     <div class="grid2"><label class="f">Partenza<input class="inp" type="date" id="tStart" value="${esc(d.start)}"></label><label class="f">Ritorno<input class="inp" type="date" id="tEnd" value="${esc(d.end)}"></label></div>
     <label class="f">Partecipanti, te compreso<input class="inp" id="tN" type="number" inputmode="numeric" min="1" value="${d.n}"></label>
     ${isNew ? `<label class="f">Valuta locale (codice di 3 lettere, puoi aggiungerne altre dopo)<input class="inp" id="tCur" placeholder="es. NPR, USD, INR" maxlength="3" style="text-transform:uppercase"></label>` : '<span class="hint">Se cambi il numero di partecipanti, le quote già calcolate si aggiornano.</span>'}`,
     [{label: 'Salva', cls: 'primary', onClick: async close => {
       const name = s.q('#tName').value.trim(); const n = parseInt(s.q('#tN').value, 10);
       if (!name) { toast('Dai un nome al viaggio'); return; } if (!(n >= 1)) { toast('Indica quanti partecipanti'); return; }
-      Object.assign(d, {name, code: s.q('#tCode').value.trim(), coordinator: s.q('#tCoord').value.trim(), start: s.q('#tStart').value || todayISO(), end: s.q('#tEnd').value, n});
+      Object.assign(d, {name, code: s.q('#tCode').value.trim(), coordinator: s.q('#tCoord').value.trim(), cashier: s.q('#tCash').value.trim(), start: s.q('#tStart').value || todayISO(), end: s.q('#tEnd').value, n});
       if (isNew) { const c = (s.q('#tCur').value || '').trim().toUpperCase(); if (/^[A-Z]{3}$/.test(c) && c !== 'EUR') d.currencies.push(c); d.lastCur = d.currencies[d.currencies.length - 1]; }
       if (isNew) { T = d; } else Object.assign(T, d);
       await saveTrip(); await store.put('meta', T.id, 'current'); close(); go(isNew ? 'cassa' : VIEW); toast(isNew ? 'Viaggio creato: registra il primo versamento' : 'Dati salvati');
