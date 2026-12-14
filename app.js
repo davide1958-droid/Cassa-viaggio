@@ -29,13 +29,14 @@ const sortKey = m => m.date + ' ' + (m.time || '00:00') + ' ' + p2(m.seq || 0).p
 const byTime = (a, b) => sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0;
 
 const DEFAULT_CATS = ['Trasporti', 'Alloggi', 'Ingressi', 'Guide', 'Mance', 'Pasti', 'Varie'];
-const TYPE_LABEL = {exp: 'Spesa', dep: 'Versamento', fx: 'Cambio', ref: 'Rimborso', adj: 'Rettifica cassa'};
+const TYPE_LABEL = {exp: 'Spesa', dep: 'Versamento', fx: 'Cambio', ref: 'Rimborso', adj: 'Rettifica cassa', atm: 'Prelievo'};
 
 const IC = {
   exp: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2z"/><path d="M9 8h6M9 12h6"/></svg>',
   dep: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>',
   fx: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3M20 16H7l3 3"/></svg>',
   ref: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>',
+  atm: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="12" rx="2"/><path d="M3 9h18M7 14h3"/></svg>',
   adj: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 12h16M12 4v4M12 16v4"/></svg>',
   cam: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>',
   close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>',
@@ -68,6 +69,11 @@ const store = {
 
 // ---------- stato ----------
 let TRIPS = [], T = null, VIEW = 'cassa';
+// Impostazioni per l'esportazione verso il budget (valgono per tutti i viaggi): il mio nome e i conti Bunq
+let SET = {me: '', accounts: []};
+async function saveSet() { await store.put('meta', JSON.parse(JSON.stringify(SET)), 'settings'); }
+const myName = () => (SET.me || (T && T.coordinator) || '').trim();
+const isMe = n => !!n && !!myName() && n.trim().toLowerCase() === myName().toLowerCase();
 const photoURL = {};   // cache id -> objectURL
 async function getPhotoURL(id) {
   if (!id) return null;
@@ -90,6 +96,7 @@ function rateInfo(t) {
   // tasso medio in EUR per unità, dai cambi registrati (o tasso impostato a mano)
   const acc = {}; const r = {EUR: 1};
   for (const m of [...t.movs].sort(byTime)) {
+    if (m.type === 'atm') { if (m.eurAmt > 0 && m.cur !== 'EUR') { const a = acc[m.cur] || (acc[m.cur] = {eur: 0, amt: 0}); a.eur += m.eurAmt; a.amt += m.amount; } continue; }
     if (m.type !== 'fx') continue;
     const rf = m.fromCur === 'EUR' ? 1 : (t.rates[m.fromCur] || (acc[m.fromCur] ? acc[m.fromCur].eur / acc[m.fromCur].amt : null));
     if (rf && m.toCur !== 'EUR') { const a = acc[m.toCur] || (acc[m.toCur] = {eur: 0, amt: 0}); a.eur += m.fromAmt * rf; a.amt += m.toAmt; }
@@ -116,10 +123,11 @@ function compute(t, untilDate) {
     if (m.type === 'dep') { add(cash, m.cur, m.amount); add(deposits, m.cur, m.amount); if (m.who) { add(P(m.who).credit, m.cur, m.amount); P(m.who).items.push({m, kind: 'dep', amount: m.amount, cur: m.cur}); } }
     else if (m.type === 'fx') { add(cash, m.fromCur, -m.fromAmt); add(cash, m.toCur, m.toAmt); }
     else if (m.type === 'adj') { add(cash, m.cur, m.amount); }
+    else if (m.type === 'atm') { add(cash, m.cur, m.amount); if (!t.solo) { add(deposits, m.cur, m.amount); const me = myName() || 'Io'; add(P(me).credit, m.cur, m.amount); P(me).items.push({m, kind: 'dep', amount: m.amount, cur: m.cur}); } }
     else if (m.type === 'exp') {
       add(spent, m.cur, m.amount);
       if (m.paidBy) { add(P(m.paidBy).credit, m.cur, m.amount); const a = {m, person: m.paidBy, amount: m.amount, cur: m.cur, paid: 0}; advances.push(a); P(m.paidBy).items.push({m, kind: 'adv', ref: a}); }
-      else add(cash, m.cur, -m.amount);
+      else if (m.method !== 'card') add(cash, m.cur, -m.amount);
       const k = (m.excluded || []).length, share = expShare(t, m);
       for (const p of (m.excluded || [])) { add(P(p).credit, m.cur, share); const o = {m, person: p, amount: share, cur: m.cur, paid: 0}; obligations.push(o); P(p).items.push({m, kind: 'obl', ref: o}); }
       const e = eur(m.amount + k * share, m.cur); if (e != null) fullCostEUR += e / t.n;
@@ -185,6 +193,7 @@ function sheet(title, bodyHTML, buttons = []) {
 function confirmSheet(title, text, okLabel, onOk, danger = true) {
   sheet(title, `<p style="margin:0">${text}</p>`, [{label: 'Annulla', cls: 'ghost', onClick: c => c()}, {label: okLabel, cls: danger ? 'primary' : 'primary', onClick: c => { c(); onOk(); }}]);
 }
+function accountOptions(sel) { const l = SET.accounts.slice(); if (sel && !l.includes(sel)) l.push(sel); return (l.length ? '' : '<option value="">Carta (conto non indicato)</option>') + l.map(a => `<option${a === sel ? ' selected' : ''}>${esc(a)}</option>`).join(''); }
 function curOptions(sel, list = T.currencies) { return list.map(c => `<option${c === sel ? ' selected' : ''}>${esc(c)}</option>`).join(''); }
 function peopleDatalist() { return `<datalist id="dlPeople">${T.people.map(p => `<option value="${esc(p)}">`).join('')}</datalist>`; }
 function rememberPerson(n) { n = (n || '').trim(); if (n && !T.people.includes(n)) T.people.push(n); return n; }
@@ -219,12 +228,13 @@ function renderCassa() {
     <div class="bal-list">${curs.map(k => `<div class="bal-row"><span class="cur">${esc(k)}</span><strong class="${c.cash[k] < -0.004 ? 'neg' : ''}">${fmt(c.cash[k])}</strong><small>${k === 'EUR' ? '' : c.rates[k] ? '≈ ' + fmt(c.cash[k] * c.rates[k], '€') : 'tasso ?'}</small></div>`).join('')}</div>
     <div class="bal-total"><span>Valore totale${c.cashEUR.ok ? '' : ' (parziale)'}</span><b>≈ ${fmt(c.cashEUR.s, '€')}</b></div>
   </section>
-  <div class="actions">
+  <div class="actions"${T.solo ? '' : ' style="grid-template-columns:repeat(5,1fr)"'}>
     <button class="btn primary big" id="aExp">${IC.exp} Registra una spesa</button>
-    <button class="btn" id="aDep">${IC.dep}Versamento</button>
+    <button class="btn" id="aDep">${IC.dep}${T.solo ? 'Contanti' : 'Versamento'}</button>
     <button class="btn" id="aFx">${IC.fx}Cambio</button>
-    <button class="btn" id="aRef">${IC.ref}Rimborso</button>
-    <button class="btn" id="aAdj">${IC.adj}Conta cassa</button>
+    <button class="btn" id="aAtm">${IC.atm}Prelievo</button>
+    ${T.solo ? '' : `<button class="btn" id="aRef">${IC.ref}Rimborso</button>`}
+    <button class="btn" id="aAdj">${IC.adj}Conta ${T.solo ? 'soldi' : 'cassa'}</button>
   </div>
   <section class="card">
     <div class="row between"><h2>Oggi · ${dayNum(T, today) >= 1 ? 'Giorno ' + dayNum(T, today) : longDate(today)}</h2><span class="muted small">${nToday} moviment${nToday === 1 ? 'o' : 'i'}</span></div>
@@ -247,7 +257,7 @@ function renderCassa() {
     <div class="grid2"><button class="btn sm primary" id="goRef">Rimborsa</button><button class="btn sm" id="goPers">Vai a Persone</button></div></section>` : ''}
   ${bkWarn}`;
   $('#aExp').onclick = () => expForm(null); $('#aDep').onclick = () => depForm(null); $('#aFx').onclick = () => fxForm(null);
-  $('#aRef').onclick = () => refundSheet(); $('#aAdj').onclick = () => countForm(); $('#aEve').onclick = () => eveningSheet(today);
+  if ($('#aRef')) $('#aRef').onclick = () => refundSheet(); $('#aAtm').onclick = () => atmForm(null); $('#aAdj').onclick = () => countForm(); $('#aEve').onclick = () => eveningSheet(today);
   if ($('#goPers')) $('#goPers').onclick = () => go('persone');
   if ($('#goRef')) $('#goRef').onclick = () => refundSheet();
   if ($('#goRates')) $('#goRates').onclick = () => go('impost');
@@ -264,8 +274,10 @@ function movLine(m, rec, c) {
     if (rec[m.id]) l2.push(`<span class="pill">${rec[m.id]}</span>`); else l2.push(`<span class="pill grey">senza ricevuta</span>`);
     if (m.paidBy) l2.push(`<span class="pill gold">pagato da ${esc(m.paidBy)}</span>`);
     if ((m.excluded || []).length) l2.push(`<span class="pill gold">${m.excluded.length} non partecipant${m.excluded.length === 1 ? 'e' : 'i'}</span>`);
-    if (m.paidBy) { amt = fmt(m.amount, m.cur); sub = 'fuori cassa'; }
-  } else if (m.type === 'dep') { ic = 'dep'; cls = 'in'; title = m.who ? 'Versamento di ' + m.who : 'Versamento del gruppo'; amt = '+' + fmt(m.amount, m.cur); if (m.perHead) sub = fmt(m.perHead, m.cur) + ' a testa'; if (m.note) l2.push(`<span>${esc(m.note)}</span>`); }
+    if (m.method === 'card') l2.push(`<span class="pill">carta${m.account ? ' ' + esc(m.account) : ''}</span>`);
+    if (m.paidBy || m.method === 'card') { amt = fmt(m.amount, m.cur); sub = 'fuori cassa'; }
+  }
+  else if (m.type === 'atm') { ic = 'atm'; cls = 'in'; title = 'Prelievo' + (m.account ? ' da ' + m.account : ''); amt = '+' + fmt(m.amount, m.cur); if (m.eurAmt) sub = '−' + fmt(m.eurAmt, '€'); if (m.note) l2.push(`<span>${esc(m.note)}</span>`); } else if (m.type === 'dep') { ic = 'dep'; cls = 'in'; title = m.who ? 'Versamento di ' + m.who : 'Versamento del gruppo'; amt = '+' + fmt(m.amount, m.cur); if (m.perHead) sub = fmt(m.perHead, m.cur) + ' a testa'; if (m.note) l2.push(`<span>${esc(m.note)}</span>`); }
   else if (m.type === 'fx') { ic = 'fx'; cls = ''; title = 'Cambio ' + m.fromCur + ' → ' + m.toCur; amt = '+' + fmt(m.toAmt, m.toCur); sub = '−' + fmt(m.fromAmt, m.fromCur); l2.push(`<span>1 ${esc(m.fromCur)} = ${NF.format(m.toAmt / m.fromAmt)} ${esc(m.toCur)}</span>`); if (m.note) l2.push(`<span>${esc(m.note)}</span>`); }
   else if (m.type === 'ref') { ic = 'ref'; title = 'Rimborso a ' + m.person; amt = '−' + fmt(m.amount, m.cur); const e = T.movs.find(x => x.id === m.expId); l2.push(`<span>${m.kind === 'adv' ? 'anticipo' : 'quota'}${e ? ' di “' + esc(e.desc) + '”' : ''}</span>`); if (m.note) l2.push(`<span>${esc(m.note)}</span>`); }
   else if (m.type === 'adj') { ic = 'adj'; cls = m.amount >= 0 ? 'in' : 'out'; title = 'Rettifica dopo conteggio'; amt = (m.amount >= 0 ? '+' : '−') + fmt(Math.abs(m.amount), m.cur); if (m.note) l2.push(`<span>${esc(m.note)}</span>`); }
@@ -289,7 +301,7 @@ function renderMov() {
 }
 function editMov(id) {
   const m = T.movs.find(x => x.id === id); if (!m) return;
-  ({exp: expForm, dep: depForm, fx: fxForm, ref: refForm, adj: adjForm})[m.type](m);
+  ({exp: expForm, dep: depForm, fx: fxForm, ref: refForm, adj: adjForm, atm: atmForm})[m.type](m);
 }
 async function removeMov(m) {
   T.movs = T.movs.filter(x => x.id !== m.id && !(m.type === 'exp' && x.type === 'ref' && x.expId === m.id && x.auto));
@@ -320,12 +332,13 @@ function expForm(m) {
       <div class="row"><button class="btn sm" type="button" id="fCam">${IC.cam} Fotografa</button><button class="btn sm ghost" type="button" id="fGal">Dalla galleria</button></div>
       <input class="inp" id="fNoRec" placeholder="Se non c'è ricevuta: perché (es. mancia autisti concordata col referente)" value="${esc(d.noReceipt || '')}">
     </div>
-    <div class="f" style="display:flex;flex-direction:column;gap:6px"><span class="f">Chi ha pagato</span>
-      <div class="seg" id="fPay"><button type="button" data-p="cassa">La cassa</button><button type="button" data-p="pers">Un partecipante</button></div>
-      <input class="inp" id="fPaidBy" list="dlPeople" placeholder="Nome di chi ha pagato con la sua carta" value="${esc(d.paidBy || '')}">
-      <span class="hint" id="fPayHint">La cassa non si muove: a questa persona spetta l'importo, che puoi rimborsare in contanti o lasciare a credito fino alla chiusura.</span>
+    <div class="f" style="display:flex;flex-direction:column;gap:6px"><span class="f">${T.solo ? 'Pagato con' : 'Chi ha pagato'}</span>
+      <div class="seg" id="fPay">${T.solo ? '<button type="button" data-p="cassa">Contanti</button><button type="button" data-p="card">Carta</button>' : '<button type="button" data-p="cassa">La cassa</button><button type="button" data-p="me">Io, con carta</button><button type="button" data-p="pers">Un altro</button>'}</div>
+      <input class="inp" id="fPaidBy" list="dlPeople" placeholder="Nome di chi ha pagato con la sua carta" value="${esc(isMe(d.paidBy) && d.method === 'card' ? '' : d.paidBy || '')}">
+      <select class="inp" id="fAcc" aria-label="Conto della carta">${accountOptions(d.account)}</select>
+      <span class="hint" id="fPayHint"></span>
     </div>
-    <div class="f" style="display:flex;flex-direction:column;gap:6px"><span class="f">Chi ha partecipato</span>
+    <div class="f" style="display:${T.solo ? 'none' : 'flex'};flex-direction:column;gap:6px"><span class="f">Chi ha partecipato</span>
       <div class="seg" id="fWho"><button type="button" data-w="all">Tutto il gruppo</button><button type="button" data-w="some">Qualcuno no</button></div>
       <div id="fExclBox" style="display:flex;flex-direction:column;gap:8px">
         <div class="chips" id="fExcl"></div>
@@ -345,8 +358,11 @@ function expForm(m) {
       if (!d.desc) { toast('Scrivi il motivo della spesa'); s.q('#fDesc').focus(); return; }
       if (!d.cat) d.cat = 'Varie';
       d.noReceipt = s.q('#fNoRec').value.trim();
-      d.paidBy = pay === 'pers' ? rememberPerson(s.q('#fPaidBy').value) : '';
+      if (pay === 'me' && !myName()) { toast('Scrivi prima il tuo nome in Viaggio › Per il budget'); return; }
+      d.method = pay === 'card' || pay === 'me' ? 'card' : ''; d.account = d.method ? s.q('#fAcc').value : '';
+      d.paidBy = pay === 'pers' ? rememberPerson(s.q('#fPaidBy').value) : pay === 'me' ? rememberPerson(myName()) : '';
       if (pay === 'pers' && !d.paidBy) { toast('Scrivi chi ha pagato'); return; }
+      if (pay === 'pers' && isMe(d.paidBy)) { toast('Se hai pagato tu, scegli “Io, con carta”'); return; }
       if (who === 'all') d.excluded = [];
       if (d.excluded.length >= T.n) { toast('I non partecipanti sono troppi rispetto al gruppo'); return; }
       d.excluded.forEach(rememberPerson);
@@ -389,8 +405,16 @@ function expForm(m) {
   const pick = inputSel => { const inp = $(inputSel); inp.value = ''; inp.onchange = async () => { const f = inp.files[0]; if (!f) return; try { photoBlob = await compressImage(f); photoRemoved = false; drawPhoto(); } catch (e) { toast('Non riesco a leggere la foto'); } }; inp.click(); };
   s.q('#fCam').onclick = () => pick('#fileCam'); s.q('#fGal').onclick = () => pick('#fileGal');
   // pagato da
-  let pay = d.paidBy ? 'pers' : 'cassa';
-  const drawPay = () => { s.q('#fPay').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.p === pay)); s.q('#fPaidBy').hidden = s.q('#fPayHint').hidden = pay !== 'pers'; };
+  let pay = d.method === 'card' ? (T.solo ? 'card' : 'me') : d.paidBy ? 'pers' : 'cassa';
+  const PAYHINT = {
+    pers: 'La cassa non si muove: a questa persona spetta l\'importo, che puoi rimborsare in contanti o lasciare a credito fino alla chiusura.',
+    me: 'La cassa non si muove: l\'importo ti spetta come anticipo, da rimborsare dalla cassa. Nel file per il budget risulta pagato con questa carta.',
+    card: 'I contanti non si muovono: la spesa va sul conto scelto.'};
+  const drawPay = () => {
+    s.q('#fPay').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.p === pay));
+    s.q('#fPaidBy').hidden = pay !== 'pers'; s.q('#fAcc').hidden = !(pay === 'me' || pay === 'card');
+    s.q('#fPayHint').hidden = !PAYHINT[pay]; s.q('#fPayHint').textContent = (PAYHINT[pay] || '') + ((pay === 'me' || pay === 'card') && !SET.accounts.length ? ' Puoi aggiungere i tuoi conti Bunq in Viaggio › Per il budget.' : '');
+  };
   s.q('#fPay').querySelectorAll('button').forEach(b => b.onclick = () => { pay = b.dataset.p; drawPay(); if (pay === 'pers') s.q('#fPaidBy').focus(); });
   drawPay();
   // partecipanti
@@ -426,12 +450,12 @@ function compressImage(file) {
 function depForm(m) {
   const isNew = !m; const d = m ? {...m} : {type: 'dep', cur: 'EUR', who: ''};
   let mode = d.who ? 'one' : 'group';
-  const body = `<div class="seg" id="dMode"><button type="button" data-m="group">Tutto il gruppo</button><button type="button" data-m="one">Una persona</button></div>
-   <div id="dGroup" style="display:flex;flex-direction:column;gap:10px"><label class="f">Quota a testa<div class="amount"><input class="inp num" id="dPer" inputmode="decimal" placeholder="0,00" value="${numIn(d.perHead)}"><select class="inp" id="dCur">${curOptions(d.cur)}</select></div></label><div class="calc" id="dCalc"></div></div>
+  const body = `<div class="seg" id="dMode"${T.solo ? ' hidden' : ''}><button type="button" data-m="group">Tutto il gruppo</button><button type="button" data-m="one">Una persona</button></div>
+   <div id="dGroup" style="display:flex;flex-direction:column;gap:10px"><label class="f">${T.solo ? 'Contanti che hai con te' : 'Quota a testa'}<div class="amount"><input class="inp num" id="dPer" inputmode="decimal" placeholder="0,00" value="${numIn(d.perHead)}"><select class="inp" id="dCur">${curOptions(d.cur)}</select></div></label><div class="calc" id="dCalc"${T.solo ? ' hidden' : ''}></div>${T.solo ? '<span class="hint">I soldi che hai già in tasca alla partenza: non vanno nel file per il budget, perché sono già nel tuo portafoglio.</span>' : ''}</div>
    <div id="dOne" style="display:flex;flex-direction:column;gap:10px"><input class="inp" id="dWho" list="dlPeople" placeholder="Nome" value="${esc(d.who)}"><div class="amount"><input class="inp num" id="dAmt" inputmode="decimal" placeholder="0,00" value="${d.who ? numIn(d.amount) : ''}"><select class="inp" id="dCur2">${curOptions(d.cur)}</select></div><span class="hint">Per chi versa una cifra diversa dagli altri. Gli resta a credito e torna nella chiusura finale.</span></div>
    <label class="f">Nota<input class="inp" id="dNote" value="${esc(d.note || '')}" placeholder="es. Cassa iniziale, Ricarica a metà viaggio"></label>
    ${stampFields(d)}${peopleDatalist()}`;
-  const s = sheet(isNew ? 'Versamento in cassa' : 'Modifica versamento', body, [...(isNew ? [] : [deleteButton(m)]), {label: 'Salva', cls: 'primary', onClick: async close => {
+  const s = sheet(T.solo ? 'Contanti con te' : isNew ? 'Versamento in cassa' : 'Modifica versamento', body, [...(isNew ? [] : [deleteButton(m)]), {label: 'Salva', cls: 'primary', onClick: async close => {
     if (mode === 'group') { const per = parseNum(s.q('#dPer').value); if (!(per > 0)) { toast('Scrivi la quota a testa'); return; } d.perHead = r2(per); d.amount = r2(per * T.n); d.cur = s.q('#dCur').value; d.who = ''; }
     else { const a = parseNum(s.q('#dAmt').value); d.who = rememberPerson(s.q('#dWho').value); if (!d.who || !(a > 0)) { toast('Scrivi nome e importo'); return; } d.amount = r2(a); d.cur = s.q('#dCur2').value; delete d.perHead; }
     d.note = s.q('#dNote').value.trim(); d.date = s.q('#fDate').value || todayISO(); d.time = s.q('#fTime').value;
@@ -463,6 +487,29 @@ function fxForm(m) {
   const draw = () => { const a = parseNum(s.q('#xFrom').value), b = parseNum(s.q('#xTo').value); s.q('#xCalc').textContent = a > 0 && b > 0 ? `Tasso ottenuto: 1 ${s.q('#xFromCur').value} = ${NF.format(b / a)} ${s.q('#xToCur').value}  ·  1 ${s.q('#xToCur').value} = ${(a / b).toFixed(5).replace('.', ',')} ${s.q('#xFromCur').value}` : 'Il tasso si calcola dalle due cifre.'; };
   ['#xFrom', '#xTo'].forEach(x => s.q(x).addEventListener('input', draw)); ['#xFromCur', '#xToCur'].forEach(x => s.q(x).addEventListener('change', draw)); draw();
   if (s.q('#xAddCur')) s.q('#xAddCur').onclick = () => { s.close(); addCurrency(() => fxForm(null)); };
+}
+
+// ---------- form PRELIEVO (bancomat con la carta di un conto Bunq) ----------
+function atmForm(m) {
+  const isNew = !m; const other = T.currencies.find(c => c !== 'EUR') || 'EUR';
+  const d = m ? {...m} : {type: 'atm', cur: T.lastCur && T.lastCur !== 'EUR' ? T.lastCur : other, account: SET.accounts[0] || ''};
+  const body = `<label class="f">Ricevi in contanti<div class="amount"><input class="inp num" id="aAmt" inputmode="decimal" placeholder="0,00" value="${numIn(d.amount)}"><select class="inp" id="aCur">${curOptions(d.cur)}</select></div></label>
+   <label class="f">Dal conto<select class="inp" id="aAcc">${accountOptions(d.account)}</select></label>
+   <label class="f">Addebito in euro, se lo conosci<input class="inp num" id="aEur" inputmode="decimal" placeholder="es. dall'app Bunq" value="${numIn(d.eurAmt)}"></label>
+   <div class="calc" id="aCalc"></div>
+   <label class="f">Dove / nota<input class="inp" id="aNote" value="${esc(d.note || '')}" placeholder="es. Bancomat aeroporto, commissione 4 €"></label>${stampFields(d)}
+   <span class="hint">${T.solo ? 'I contanti entrano nel tuo portafoglio di viaggio.' : 'I contanti entrano nella cassa comune e ti restano a credito, come un tuo versamento.'} Nel file per il budget il prelievo è un trasferimento, non una spesa.</span>`;
+  const s = sheet(isNew ? 'Prelievo al bancomat' : 'Modifica prelievo', body, [...(isNew ? [] : [deleteButton(m)]), {label: 'Salva', cls: 'primary', onClick: async close => {
+    const a = parseNum(s.q('#aAmt').value), e = parseNum(s.q('#aEur').value);
+    if (!(a > 0)) { toast('Scrivi quanto hai prelevato'); return; }
+    if (!T.solo && !myName()) { toast('Scrivi prima il tuo nome in Viaggio › Per il budget'); return; }
+    Object.assign(d, {amount: r2(a), cur: s.q('#aCur').value, account: s.q('#aAcc').value, eurAmt: e > 0 ? r2(e) : null, note: s.q('#aNote').value.trim(), date: s.q('#fDate').value || todayISO(), time: s.q('#fTime').value});
+    if (d.cur === 'EUR') d.eurAmt = d.amount;
+    if (isNew) { d.id = uid(); d.seq = nextSeq(); T.movs.push(d); } else Object.assign(m, d);
+    T.lastCur = d.cur; await saveTrip(); close(); render(); toast('Prelievo registrato');
+  }}]);
+  const draw = () => { const a = parseNum(s.q('#aAmt').value), e = parseNum(s.q('#aEur').value), c = s.q('#aCur').value; s.q('#aCalc').textContent = a > 0 && e > 0 && c !== 'EUR' ? `Cambio del prelievo: 1 € = ${NF.format(a / e)} ${c}. Lo uso anche per il cambio medio.` : 'Se scrivi l\'addebito in euro, il prelievo conta anche per il cambio medio.'; };
+  ['#aAmt', '#aEur'].forEach(x => s.q(x).addEventListener('input', draw)); s.q('#aCur').addEventListener('change', draw); draw();
 }
 
 // ---------- form RIMBORSO ----------
@@ -611,7 +658,8 @@ function renderStampa() {
    <span class="hint">Crea il file PDF: puoi salvarlo, mandarlo per email o WhatsApp, o metterlo su Drive.</span>
    <button class="btn" id="pPrint">Stampa</button>
    <span class="hint">Per stampare con una stampante collegata al telefono.</span></div>
-   <div class="card"><h2>Foglio Excel</h2><p class="muted small" style="margin:0">Tutti i movimenti del periodo scelto, una riga ciascuno, da aprire con Excel.</p><button class="btn" id="pCsv">Esporta per Excel</button></div>`;
+   <div class="card"><h2>Foglio Excel</h2><p class="muted small" style="margin:0">Tutti i movimenti del periodo scelto, una riga ciascuno, da aprire con Excel.</p><button class="btn" id="pCsv">Esporta per Excel</button></div>
+   <div class="card"><h2>File per il budget</h2><p class="muted small" style="margin:0">Tutto il viaggio, solo i movimenti che riguardano te, nel formato concordato col budget (BIL-EXP): spese con la tua quota, prelievi, cambi, versamenti e rimborsi ricevuti.</p>${T.solo || myName() ? '' : '<div class="warnbox">Scrivi il tuo nome in Viaggio › Per il budget: serve a riconoscere le tue quote e i tuoi rimborsi.</div>'}<button class="btn" id="pBud">Esporta per il budget</button></div>`;
   const setR = (a, b) => { $('#pFrom').value = a; $('#pTo').value = b; };
   const t = todayISO(); const clamp = d => d < days[0] ? days[0] : d > days[days.length - 1] ? days[days.length - 1] : d;
   $('#pAll').onclick = () => setR(days[0], days[days.length - 1]); $('#pToday').onclick = () => setR(clamp(t), clamp(t)); $('#pUntil').onclick = () => setR(days[0], clamp(t));
@@ -620,6 +668,7 @@ function renderStampa() {
   $('#pPrint').onclick = () => { const [a, b] = range(); printReport(a, b, opts()); };
   $('#pPdf').onclick = () => { const [a, b] = range(); pdfReport(a, b, opts()); };
   $('#pCsv').onclick = () => { const [a, b] = range(); exportCSV(a, b); };
+  $('#pBud').onclick = () => { if (!T.solo && !myName()) { toast('Scrivi prima il tuo nome in Viaggio › Per il budget'); return; } exportBudget(T); };
 }
 // Il rendiconto è descritto una volta sola (reportModel) e poi disegnato come PDF (file) o come pagina da stampare.
 function reportModel(from, to, o) {
@@ -640,10 +689,10 @@ function reportModel(from, to, o) {
   M.note = 'Importi nella valuta in cui sono stati pagati. Controvalore in euro al cambio medio del viaggio: ' + (Object.keys(R).filter(k => k !== 'EUR').map(k => '1 ' + k + ' = ' + R[k].toFixed(5).replace('.', ',') + ' €').join('; ') || 'solo euro') + '. Rif. = numero dello scontrino in allegato.';
   const B = x => M.blocks.push(x);
   // 1. Versamenti
-  const deps = inRange.filter(m => m.type === 'dep'); const depTot = accum(deps);
+  const deps = inRange.filter(m => m.type === 'dep' || m.type === 'atm'); const depTot = accum(deps);
   B({h2: '1. Versamenti (entrate)'});
   B({head: ['Data', 'Partecipante / Causale', 'Importo', 'Val.', '€', 'Note'], right: [2, 4], widths: [18, 52, 24, 12, 20, null],
-    rows: [...(deps.length ? deps.map(m => ({cells: [dmy(m.date), m.who ? m.who : 'Tutti' + (m.perHead ? ' (quota ' + fmt(m.perHead) + ' × ' + T.n + ')' : ''), fmt(m.amount), m.cur, eurS(m.amount, m.cur), m.note || '']})) : [{cells: [sp('Nessun versamento nel periodo.', 6)]}]),
+    rows: [...(deps.length ? deps.map(m => ({cells: [dmy(m.date), m.type === 'atm' ? (T.solo ? 'Prelievo bancomat' : (myName() || 'Coordinatore') + ' – prelievo bancomat') + (m.account ? ' (' + m.account + ')' : '') : m.who ? m.who : 'Tutti' + (m.perHead ? ' (quota ' + fmt(m.perHead) + ' × ' + T.n + ')' : ''), fmt(m.amount), m.cur, eurS(m.amount, m.cur), m.note || '']})) : [{cells: [sp('Nessun versamento nel periodo.', 6)]}]),
       {style: 'tot', cells: [sp('Totale entrate', 2), sp(ml(depTot), 2), fmt(sumE(depTot)), '']}]});
   const fxs = inRange.filter(m => m.type === 'fx');
   if (o.cash && fxs.length) { B({h3: 'Cambi valuta'}); B({head: ['Data', 'Dato', 'Ricevuto', 'Tasso', 'Note'], right: [1, 2], widths: [18, 30, 34, 42, null], rows: fxs.map(m => ({cells: [dmy(m.date), fmt(m.fromAmt, m.fromCur), fmt(m.toAmt, m.toCur), '1 ' + m.fromCur + ' = ' + NF.format(m.toAmt / m.fromAmt) + ' ' + m.toCur, m.note || '']}))}); }
@@ -657,7 +706,7 @@ function reportModel(from, to, o) {
       if (m.type === 'exp') {
         const k = (m.excluded || []).length;
         const sub = [m.cat, !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : '')].filter(Boolean).join(' · ');
-        return {cells: [m.time || '', rec[m.id] || '–', m.desc + (m.place ? ' – ' + m.place : '') + '\n' + sub, m.paidBy ? m.paidBy + '\n(fuori cassa)' : 'Cassa', k ? 'Esclusi: ' + m.excluded.join(', ') : 'Tutti', fmt(m.amount), m.cur, eurS(m.amount, m.cur)]};
+        return {cells: [m.time || '', rec[m.id] || '–', m.desc + (m.place ? ' – ' + m.place : '') + '\n' + sub, m.paidBy ? m.paidBy + (m.method === 'card' ? ' con carta' : '') + '\n(fuori cassa)' : m.method === 'card' ? 'Carta' + (m.account ? '\n' + m.account : '') : T.solo ? 'Contanti' : 'Cassa', k ? 'Esclusi: ' + m.excluded.join(', ') : 'Tutti', fmt(m.amount), m.cur, eurS(m.amount, m.cur)]};
       }
       if (m.type === 'ref') return {cells: [m.time || '', '', 'Rimborso a ' + m.person + '\n' + (m.kind === 'adv' ? 'anticipo di ' : 'quota di ') + descOf(m.expId) + (m.note ? ' · ' + m.note : ''), 'Cassa', m.person, fmt(m.amount), m.cur, eurS(m.amount, m.cur)]};
       return {cells: [m.time || '', '', 'Rettifica dopo conteggio' + (m.note ? '\n' + m.note : ''), 'Cassa', '', (m.amount >= 0 ? '+' : '−') + fmt(Math.abs(m.amount)), m.cur, '']};
@@ -804,6 +853,53 @@ function exportCSV(from, to) {
   saveFile(new Blob([csv], {type: 'text/csv;charset=utf-8'}), `Cassa ${T.name} ${from}_${to}.csv`.replace(/[\\/:*?"<>|]/g, ''));
 }
 
+// ---------- file per il budget (specifica BIL-EXP R0 del 14/12/2026) ----------
+// Una riga per movimento che tocca i soldi di Davide. CSV UTF-8, separatore ";", decimali con la virgola.
+// Quota mia è nella stessa valuta di Importo: nei viaggi da solo è uguale all'importo.
+const BUDGET_HEAD = ['Viaggio', 'Data', 'Tipo', 'Importo', 'Valuta', 'Importo in euro', 'Pagato con', 'Categoria', 'Descrizione', 'Quota mia'];
+const BUDGET_CAT = {Alloggi: 'Alloggio', Pasti: 'Cibo'};
+function budgetRows(t) {
+  const R = rateInfo(t), me = myName(), same = (a, b) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+  const viaggio = t.name + ' (' + t.start + ' – ' + (t.end || '') + ')';
+  const eurOf = (v, c) => R[c] != null ? v * R[c] : null;
+  const card = a => 'Carta' + (a ? ' ' + a : '');
+  const cashLabel = t.solo ? 'Contanti' : 'Contanti cassa comune';
+  const out = [];
+  const row = (m, tipo, amount, cur, eur, pagato, cat, desc, quota) => out.push({Viaggio: viaggio, Data: m.date, Tipo: tipo, Importo: amount, Valuta: cur, 'Importo in euro': eur, 'Pagato con': pagato, Categoria: cat, Descrizione: desc, 'Quota mia': quota});
+  for (const m of [...t.movs].sort(byTime)) {
+    if (m.type === 'exp') {
+      const ex = m.excluded || [], part = t.n - ex.length;
+      const quota = t.solo ? m.amount : ex.some(p => same(p, me)) ? 0 : part > 0 ? m.amount / part : 0;
+      const pagato = m.method === 'card' ? card(m.account) : m.paidBy ? 'Anticipato da ' + m.paidBy : cashLabel;
+      const desc = [m.desc + (m.place ? ' – ' + m.place : ''), !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : ''), !t.solo && ex.length && 'non hanno partecipato: ' + ex.join(', ')].filter(Boolean).join(' – ');
+      row(m, 'Spesa', m.amount, m.cur, eurOf(m.amount, m.cur), pagato, 'Viaggi › ' + (BUDGET_CAT[m.cat] || m.cat || 'Varie'), desc, quota);
+    } else if (m.type === 'atm') {
+      row(m, 'Prelievo', m.amount, m.cur, m.eurAmt || eurOf(m.amount, m.cur), card(m.account), '', [t.solo ? 'Prelievo bancomat' : 'Prelievo bancomat versato nella cassa comune', m.note].filter(Boolean).join(' – '), m.amount);
+    } else if (m.type === 'fx' && t.solo) {
+      row(m, 'Cambio', m.toAmt, m.toCur, eurOf(m.fromAmt, m.fromCur), 'Contanti', '', [`Cambio di ${r2(m.fromAmt).toFixed(2).replace('.', ',')} ${m.fromCur} in ${m.toCur}`, m.note].filter(Boolean).join(' – '), m.toAmt);
+    } else if (m.type === 'dep' && !t.solo && (!m.who || same(m.who, me))) {
+      const quota = m.who ? m.amount : m.perHead || m.amount / t.n;
+      row(m, 'Versamento in cassa comune', m.amount, m.cur, eurOf(m.amount, m.cur), 'Contanti', '', m.who ? 'Mio versamento' + (m.note ? ' – ' + m.note : '') : (m.note || 'Quota cassa comune') + ' – ' + t.n + ' partecipanti', quota);
+    } else if (m.type === 'ref' && !t.solo && same(m.person, me)) {
+      const e = t.movs.find(x => x.id === m.expId);
+      row(m, 'Rimborso ricevuto', m.amount, m.cur, eurOf(m.amount, m.cur), cashLabel, '', (e ? (m.kind === 'adv' ? 'Rimborso del mio anticipo: ' : 'Rimborso della mia quota: ') + e.desc : 'Rimborso dalla cassa') + (m.note ? ' – ' + m.note : ''), m.amount);
+    } else if (m.type === 'adj' && t.solo && m.amount < 0) {
+      row(m, 'Spesa', -m.amount, m.cur, eurOf(-m.amount, m.cur), 'Contanti', 'Viaggi › Varie', 'Differenza di contanti dopo il conteggio' + (m.note ? ' – ' + m.note : ''), -m.amount);
+    }
+  }
+  return out;
+}
+function budgetCSV(t) {
+  const n = v => v == null || v === '' ? '' : typeof v === 'number' ? (Math.round((v + Number.EPSILON) * 100) / 100).toFixed(2).replace('.', ',') : v;
+  return '\ufeff' + [BUDGET_HEAD, ...budgetRows(t).map(r => BUDGET_HEAD.map(h => n(r[h])))].map(r => r.map(csvCell).join(';')).join('\r\n') + '\r\n';
+}
+const budgetFileName = t => ('CassaViaggio_' + t.name + '_' + todayISO() + '.csv').replace(/[\\/:*?"<>|]/g, '');
+function exportBudget(t) {
+  const miss = missingRates(compute(t));
+  saveFile(new Blob([budgetCSV(t)], {type: 'text/csv;charset=utf-8'}), budgetFileName(t));
+  if (miss.length) setTimeout(() => toast('Manca il tasso di ' + miss.join(', ') + ': in quelle righe l\'importo in euro è vuoto', 4500), 300);
+}
+
 // ---------- salvataggio file / backup ----------
 async function saveFile(blob, name) {
   const file = new File([blob], name, {type: blob.type});
@@ -813,7 +909,7 @@ async function saveFile(blob, name) {
 const blobToDataURL = b => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
 async function exportBackup() {
   const photos = {}; for (const m of T.movs) if (m.photo) { const b = await store.get('photos', m.photo); if (b) photos[m.photo] = await blobToDataURL(b); }
-  const data = {app: 'cassa-viaggio', version: 1, saved: new Date().toISOString(), trip: T, photos};
+  const data = {app: 'cassa-viaggio', version: 1, saved: new Date().toISOString(), trip: T, photos, settings: SET};
   const ok = await saveFile(new Blob([JSON.stringify(data)], {type: 'application/json'}), `Backup cassa ${T.name} ${todayISO()}.json`.replace(/[\\/:*?"<>|]/g, ''));
   if (ok) { T.lastBackup = Date.now(); await saveTrip(); render(); }
 }
@@ -823,6 +919,7 @@ $('#fileRestore').addEventListener('change', async e => {
   if (data.app !== 'cassa-viaggio' || !data.trip) { toast('Questo file non è un backup della cassa'); return; }
   const doIt = async () => {
     for (const id in data.photos || {}) { const b = await (await fetch(data.photos[id])).blob(); await store.put('photos', b, id); }
+    if (data.settings && !SET.me && !SET.accounts.length) { SET = Object.assign({me: '', accounts: []}, data.settings); await saveSet(); }
     T = data.trip; T.lastBackup = Date.now(); await saveTrip(); await store.put('meta', T.id, 'current'); go('cassa'); toast('Viaggio ripristinato');
   };
   if (TRIPS.some(t => t.id === data.trip.id)) confirmSheet('Sostituire il viaggio?', `Sul telefono c'è già “${esc(data.trip.name)}”. I dati attuali verranno sostituiti con quelli del backup del ${esc((data.saved || '').slice(0, 10))}.`, 'Sostituisci', doIt);
@@ -834,7 +931,10 @@ function renderImpost() {
   if (!T) { render(); return; }
   const R = rateInfo(T);
   $('#main').innerHTML = `<div class="card"><div class="row between"><h2>${esc(T.name)}</h2><button class="btn sm" id="iEdit">Modifica</button></div>
-    <dl class="kv"><dt>Codice pratica</dt><dd>${esc(T.code || '–')}</dd><dt>Coordinatore</dt><dd>${esc(T.coordinator || '–')}</dd><dt>Cassiere</dt><dd>${esc(T.cashier || '–')}</dd><dt>Date</dt><dd>${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</dd><dt>Partecipanti, te compreso</dt><dd>${T.n}</dd></dl></div>
+    <dl class="kv"><dt>Codice pratica</dt><dd>${esc(T.code || '–')}</dd><dt>Coordinatore</dt><dd>${esc(T.coordinator || '–')}</dd><dt>Cassiere</dt><dd>${esc(T.cashier || '–')}</dd><dt>Date</dt><dd>${dmy(T.start)}${T.end ? ' – ' + dmy(T.end) : ''}</dd><dt>Tipo</dt><dd>${T.solo ? 'Da solo' : 'Di gruppo, cassa comune'}</dd>${T.solo ? '' : `<dt>Partecipanti, te compreso</dt><dd>${T.n}</dd>`}</dl></div>
+  <div class="card"><h2>Per il budget</h2><p class="muted small" style="margin:0">Valgono per tutti i viaggi. Il tuo nome serve a riconoscere le tue spese e i tuoi rimborsi nei viaggi di gruppo; i conti sono quelli Bunq delle carte che usi.</p>
+    <label class="f">Il tuo nome<input class="inp" id="iMe" value="${esc(SET.me)}" placeholder="${esc(T.coordinator || 'es. Davide')}"></label>
+    <span class="f">Conti Bunq</span><div class="chips">${SET.accounts.map((a, i) => `<button class="chip" data-acc="${i}">${esc(a)}<span class="x">×</span></button>`).join('')}<button class="chip add" id="iAcc">+ Conto</button></div></div>
   <div class="card"><h2>Valute e cambio medio</h2>
     ${T.currencies.map(c => `<div class="row between"><b>${esc(c)}</b>${c === 'EUR' ? '<span class="muted small">valuta base</span>' : `<span class="small">${R[c] ? '1 ' + esc(c) + ' = ' + R[c].toFixed(5).replace('.', ',') + ' €' + (T.rates[c] ? ' <span class="pill gold">a mano</span>' : '') : '<span class="pill gold">nessun cambio</span>'} <button class="btn sm ghost" data-rate="${esc(c)}">Tasso</button></span>`}</div>`).join('')}
     <span class="hint">Il cambio medio si calcola dai cambi registrati. Serve per il controvalore in euro.</span>
@@ -850,6 +950,9 @@ function renderImpost() {
   document.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => rateForm(b.dataset.rate));
   document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { const i = +b.dataset.cat, name = T.categories[i]; const used = T.movs.some(m => m.cat === name); if (used) { toast('Categoria usata in alcune spese: non la tolgo'); return; } T.categories.splice(i, 1); saveTrip().then(renderImpost); });
   $('#iCat').onclick = () => { const s = sheet('Nuova categoria', `<input class="inp" id="nc" placeholder="es. Permessi trekking">`, [{label: 'Crea', cls: 'primary', onClick: async c => { const v = s.q('#nc').value.trim(); if (v && !T.categories.includes(v)) { T.categories.push(v); await saveTrip(); } c(); renderImpost(); }}]); s.q('#nc').focus(); };
+  $('#iMe').onchange = async () => { SET.me = $('#iMe').value.trim(); await saveSet(); toast('Nome salvato'); };
+  document.querySelectorAll('[data-acc]').forEach(b => b.onclick = async () => { SET.accounts.splice(+b.dataset.acc, 1); await saveSet(); renderImpost(); });
+  $('#iAcc').onclick = () => { const s = sheet('Nuovo conto', `<input class="inp" id="na" placeholder="es. Bunq Viaggi">`, [{label: 'Aggiungi', cls: 'primary', onClick: async c => { const v = s.q('#na').value.trim(); if (v && !SET.accounts.includes(v)) { SET.accounts.push(v); await saveSet(); } c(); renderImpost(); }}]); s.q('#na').focus(); };
   $('#iBk').onclick = exportBackup; $('#iRs').onclick = () => $('#fileRestore').click();
   document.querySelectorAll('[data-open]').forEach(b => b.onclick = async () => { T = TRIPS.find(t => t.id === b.dataset.open); await store.put('meta', T.id, 'current'); go('cassa'); });
   $('#iNew').onclick = () => tripForm(null);
@@ -860,21 +963,25 @@ function renderImpost() {
 function setTheme(t) { try { localStorage.setItem('theme', t); } catch (e) {} if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
 function tripForm(t) {
   const isNew = !t; const d = t ? {...t} : newTrip();
-  const s = sheet(isNew ? 'Nuovo viaggio' : 'Dati del viaggio', `<label class="f">Nome del viaggio<input class="inp" id="tName" value="${isNew ? '' : esc(d.name)}" placeholder="es. Nepal – Trekking Annapurna"></label>
+  let kind = d.solo ? 'solo' : 'group';
+  const s = sheet(isNew ? 'Nuovo viaggio' : 'Dati del viaggio', `<div class="seg" id="tKind"><button type="button" data-k="group">Di gruppo, cassa comune</button><button type="button" data-k="solo">Da solo</button></div>
+    <label class="f">Nome del viaggio<input class="inp" id="tName" value="${isNew ? '' : esc(d.name)}" placeholder="es. Nepal – Trekking Annapurna"></label>
     <div class="grid2"><label class="f">Codice pratica<input class="inp" id="tCode" value="${esc(d.code)}"></label><label class="f">Coordinatore<input class="inp" id="tCoord" value="${esc(d.coordinator)}"></label></div>
     <label class="f">Cassiere (se diverso dal coordinatore)<input class="inp" id="tCash" value="${esc(d.cashier || '')}"></label>
     <div class="grid2"><label class="f">Partenza<input class="inp" type="date" id="tStart" value="${esc(d.start)}"></label><label class="f">Ritorno<input class="inp" type="date" id="tEnd" value="${esc(d.end)}"></label></div>
-    <label class="f">Partecipanti, te compreso<input class="inp" id="tN" type="number" inputmode="numeric" min="1" value="${d.n}"></label>
+    <label class="f" id="tNBox">Partecipanti, te compreso<input class="inp" id="tN" type="number" inputmode="numeric" min="1" value="${d.n}"></label>
     ${isNew ? `<label class="f">Valuta locale (codice di 3 lettere, puoi aggiungerne altre dopo)<input class="inp" id="tCur" placeholder="es. NPR, USD, INR" maxlength="3" style="text-transform:uppercase"></label>` : '<span class="hint">Se cambi il numero di partecipanti, le quote già calcolate si aggiornano.</span>'}`,
     [{label: 'Salva', cls: 'primary', onClick: async close => {
-      const name = s.q('#tName').value.trim(); const n = parseInt(s.q('#tN').value, 10);
+      const name = s.q('#tName').value.trim(); const n = kind === 'solo' ? 1 : parseInt(s.q('#tN').value, 10);
       if (!name) { toast('Dai un nome al viaggio'); return; } if (!(n >= 1)) { toast('Indica quanti partecipanti'); return; }
-      Object.assign(d, {name, code: s.q('#tCode').value.trim(), coordinator: s.q('#tCoord').value.trim(), cashier: s.q('#tCash').value.trim(), start: s.q('#tStart').value || todayISO(), end: s.q('#tEnd').value, n});
+      Object.assign(d, {name, code: s.q('#tCode').value.trim(), coordinator: s.q('#tCoord').value.trim(), cashier: s.q('#tCash').value.trim(), start: s.q('#tStart').value || todayISO(), end: s.q('#tEnd').value, n, solo: kind === 'solo'});
       if (isNew) { const c = (s.q('#tCur').value || '').trim().toUpperCase(); if (/^[A-Z]{3}$/.test(c) && c !== 'EUR') d.currencies.push(c); d.lastCur = d.currencies[d.currencies.length - 1]; }
       if (isNew) { T = d; } else Object.assign(T, d);
       await saveTrip(); await store.put('meta', T.id, 'current'); close(); go(isNew ? 'cassa' : VIEW); toast(isNew ? 'Viaggio creato: registra il primo versamento' : 'Dati salvati');
       try { navigator.storage?.persist?.(); } catch (e) {}
     }}]);
+  const drawKind = () => { s.q('#tKind').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.k === kind)); s.q('#tNBox').hidden = kind === 'solo'; };
+  s.q('#tKind').querySelectorAll('button').forEach(b => b.onclick = () => { kind = b.dataset.k; drawKind(); }); drawKind();
   if (isNew) setTimeout(() => s.q('#tName').focus(), 60);
 }
 function addCurrency(after) {
@@ -923,6 +1030,7 @@ async function loadSample() {
   try { DB = await idbOpen(); } catch (e) { DB = null; setTimeout(() => toast('Attenzione: questo browser non salva i dati in modo permanente', 5000), 400); }
   try { TRIPS = await store.all('trips'); } catch (e) { TRIPS = []; }
   let cur = null; try { cur = await store.get('meta', 'current'); } catch (e) {}
+  try { const st = await store.get('meta', 'settings'); if (st) SET = Object.assign(SET, st); } catch (e) {}
   T = TRIPS.find(t => t.id === cur) || TRIPS[0] || null;
   if (!T) VIEW = 'cassa';
   render();
