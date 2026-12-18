@@ -28,7 +28,26 @@ const dayNum = (t, iso) => Math.round((Date.parse(iso + 'T12:00:00') - Date.pars
 const sortKey = m => m.date + ' ' + (m.time || '00:00') + ' ' + p2(m.seq || 0).padStart(9, '0');
 const byTime = (a, b) => sortKey(a) < sortKey(b) ? -1 : sortKey(a) > sortKey(b) ? 1 : 0;
 
-const DEFAULT_CATS = ['Trasporti', 'Alloggi', 'Ingressi', 'Guide', 'Mance', 'Pasti', 'Varie'];
+const DEFAULT_CATS = ['Trasporti', 'Alloggi', 'Ingressi', 'Guide', 'Mance', 'Pasti', 'Varie'];   // viaggi creati prima del vocabolario VIA-VOC
+// Vocabolario comune delle spese di viaggio (specifica VIA-VOC rev. 0 del 18/12/2026).
+// Chiave di una voce: "Categoria › Voce"; per le categorie a voce unica la chiave è solo "Categoria".
+const SEP = ' › ';
+const VOC = [
+  ['Quota viaggio', []],
+  ['Trasporti', ['Voli', 'Traghetti e barche', 'Auto', 'Trasporti pubblici', 'Taxi e transfer', 'Camper']],
+  ['Alloggio', ['Hotel e B&B', 'Ostelli', 'Appartamenti', 'Campeggi e aree camper']],
+  ['Pasti', ['Spesa', 'Bar e ristoranti']],
+  ['Visite ed esperienze', ['Ingressi e musei', 'Escursioni e guide', 'Attività']],
+  ['Documenti e salute', ['Visti e permessi', 'Assicurazione', 'Salute e farmacia']],
+  ['Comunicazioni', ['SIM e dati']],
+  ['Acquisti e regali', []], ['Mance', []], ['Varie', []],
+];
+const VOC_HINT = {'Quota viaggio': 'quota pagata al tour operator, non scorporabile', 'Trasporti › Auto': 'noleggio, carburante, parcheggi, pedaggi', 'Trasporti › Trasporti pubblici': 'bus, treni, metro', 'Trasporti › Camper': 'carburante, aree, pedaggi', 'Visite ed esperienze › Attività': 'immersioni, corsi e simili'};
+const VOC_KEYS = VOC.flatMap(([c, v]) => v.length ? v.map(x => c + SEP + x) : [c]);
+const UNJ = 'Contanti non giustificati';   // solo dal conteggio dei contanti, non si sceglie a mano
+const vocDefault = () => VOC_KEYS.filter(k => !['Quota viaggio', 'Trasporti › Camper', 'Alloggio › Campeggi e aree camper'].includes(k));
+const catShort = k => String(k || '').includes(SEP) ? k.split(SEP).slice(1).join(SEP) : k;
+const sameName = (a, b) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
 const TYPE_LABEL = {exp: 'Spesa', dep: 'Versamento', fx: 'Cambio', ref: 'Rimborso', adj: 'Rettifica cassa', atm: 'Prelievo'};
 
 const IC = {
@@ -87,7 +106,7 @@ function nextSeq() { return (T.seqCounter = (T.seqCounter || 0) + 1); }
 function newTrip(o = {}) {
   return Object.assign({
     id: uid(), name: 'Nuovo viaggio', code: '', coordinator: '', start: todayISO(), end: '', n: 12,
-    currencies: ['EUR'], rates: {}, categories: DEFAULT_CATS.slice(), people: [], movs: [], created: Date.now(), seqCounter: 0, lastCur: 'EUR',
+    currencies: ['EUR'], rates: {}, categories: vocDefault(), voc: 1, budget: {total: null, voci: {}}, people: [], movs: [], created: Date.now(), seqCounter: 0, lastCur: 'EUR',
   }, o);
 }
 
@@ -146,6 +165,36 @@ function compute(t, untilDate) {
   let creditsEUR = 0; for (const n in people) { people[n].creditEUR = sumEUR(people[n].credit).s; creditsEUR += people[n].creditEUR; }
   const share = (cashEUR.s - creditsEUR) / t.n;
   return {movs, cash, spent, deposits, people, obligations, advances, rates, eur, cashEUR, spentEUR, fullCostEUR, creditsEUR, share};
+}
+// La mia parte di una spesa, nella valuta della spesa (da solo: tutta; in gruppo: la quota, zero se non ho partecipato)
+function myQuota(t, m) { const ex = m.excluded || [], part = t.n - ex.length; return t.solo ? m.amount : ex.some(p => sameName(p, myName())) ? 0 : part > 0 ? m.amount / part : 0; }
+// Speso per voce, in euro, per il budget del viaggio. Da solo conta anche la differenza negativa al conteggio dei contanti.
+function tripSpend(t) {
+  const R = rateInfo(t), out = {by: {}, total: 0, miss: new Set()};
+  for (const m of t.movs) {
+    let k, v;
+    if (m.type === 'exp') { k = m.cat || 'Varie'; v = myQuota(t, m); }
+    else if (m.type === 'adj' && t.solo && m.amount < 0) { k = UNJ; v = -m.amount; }
+    else continue;
+    if (!(v > 0)) continue;
+    if (R[m.cur] == null) { out.miss.add(m.cur); continue; }
+    const e = v * R[m.cur]; out.by[k] = (out.by[k] || 0) + e; out.total += e;
+  }
+  return out;
+}
+function budgetInfo(t) {
+  const b = t.budget || {}, voci = b.voci || {};
+  const hasVoci = Object.keys(voci).some(k => voci[k] > 0);
+  if (!(b.total > 0) && !hasVoci) return null;
+  const sp = tripSpend(t), today = todayISO();
+  const totDays = t.end && t.end >= t.start ? dayNum(t, t.end) : null;
+  const elapsed = Math.max(1, Math.min(dayNum(t, today), totDays || Infinity));
+  const left = totDays ? Math.max(0, totDays - Math.max(0, dayNum(t, today))) : null;   // giorni ancora da vivere, oggi escluso
+  const rows = Object.keys(voci).filter(k => voci[k] > 0).map(k => ({k, budget: voci[k], spent: sp.by[k] || 0}));
+  rows.forEach(r => r.pct = r.spent / r.budget);
+  const noBudget = Object.keys(sp.by).filter(k => !(voci[k] > 0) && sp.by[k] > 0.004).map(k => ({k, spent: sp.by[k]}));
+  return {total: b.total > 0 ? b.total : null, spent: sp.total, miss: [...sp.miss], totDays, elapsed, left, rows,
+    over: rows.filter(r => r.spent > r.budget + 0.004), near: rows.filter(r => r.pct >= 0.9 && r.spent <= r.budget + 0.004), noBudget};
 }
 function missingRates(c) { const s = new Set(); const chk = o => { for (const k in o) if (c.rates[k] == null && Math.abs(o[k]) > 0.004) s.add(k); }; chk(c.cash); chk(c.spent); for (const n in c.people) chk(c.people[n].credit); return [...s]; }
 function sumOK(c, n) { const o = c.people[n].credit; for (const k in o) if (c.rates[k] == null && Math.abs(o[k]) > 0.004) return false; return true; }
@@ -251,6 +300,7 @@ function renderCassa() {
     </dl>
     ${c.cashEUR.ok && c.spentEUR.ok && Object.keys(c.people).every(n => sumOK(c, n)) ? '' : `<div class="warnbox">Manca il tasso di cambio di ${missingRates(c).join(', ')}: gli euro equivalenti sono incompleti. <button class="btn sm" id="goRates" style="margin-top:6px">Imposta il tasso</button></div>`}
   </section>
+  ${budgetCardHTML()}
   ${pendingObl.length || pendingAdv.length ? `<section class="card"><h2>Da sistemare</h2>
     ${pendingObl.map(o => `<div class="row between small"><span><b>${esc(o.person)}</b> · quota di “${esc(o.m.desc)}”</span><b>${fmt(o.amount - o.paid, o.cur)}</b></div>`).join('')}
     ${pendingAdv.map(a => `<div class="row between small"><span><b>${esc(a.person)}</b> · ha anticipato “${esc(a.m.desc)}”</span><b>${fmt(a.amount - a.paid, a.cur)}</b></div>`).join('')}
@@ -262,7 +312,47 @@ function renderCassa() {
   if ($('#goRef')) $('#goRef').onclick = () => refundSheet();
   if ($('#goRates')) $('#goRates').onclick = () => go('impost');
   if ($('#bkNow')) $('#bkNow').onclick = exportBackup;
+  if ($('#goBudget')) $('#goBudget').onclick = () => budgetForm();
   if ($('#sDel')) $('#sDel').onclick = () => confirmSheet('Eliminare l\'esempio?', 'Il viaggio di esempio verrà cancellato.', 'Elimina', () => deleteTrip(T.id));
+}
+
+function budgetCardHTML() {
+  const b = budgetInfo(T);
+  if (!b) return T.voc ? `<section class="card"><div class="row between"><h2>Budget del viaggio</h2><button class="btn sm" id="goBudget">Imposta</button></div><span class="muted small">Nessun budget impostato: indica il tetto e, se vuoi, quanto prevedi per ogni voce.</span></section>` : '';
+  const pct = b.total ? b.spent / b.total : null;
+  const bar = pct == null ? '' : `<div style="height:10px;border-radius:6px;background:var(--surface2);border:1px solid var(--line);overflow:hidden;margin:4px 0 8px"><div style="height:100%;width:${Math.min(100, pct * 100).toFixed(1)}%;background:${pct > 1 ? 'var(--neg)' : pct >= 0.9 ? 'var(--gold)' : 'var(--pos)'}"></div></div>`;
+  const who = T.solo ? '' : '<span class="hint">Nei viaggi di gruppo conta la tua quota delle spese.</span>';
+  const kv = [];
+  kv.push(`<dt>Speso</dt><dd>≈ ${fmt(b.spent, '€')}${b.total ? ' di ' + fmt(b.total, '€') + ' (' + Math.round(pct * 100) + '%)' : ''}</dd>`);
+  if (b.total) kv.push(`<dt>Residuo</dt><dd class="${b.total - b.spent < 0 ? 'neg' : ''}">≈ ${fmt(b.total - b.spent, '€')}</dd>`);
+  kv.push(`<dt>Media al giorno (${b.elapsed} gg)</dt><dd>≈ ${fmt(b.spent / b.elapsed, '€')}${b.total && b.totDays ? ' · obiettivo ' + fmt(b.total / b.totDays, '€') : ''}</dd>`);
+  if (b.total && b.left) kv.push(`<dt>Per restare nel budget, nei ${b.left} gg che restano</dt><dd>≈ ${fmt(Math.max(0, b.total - b.spent) / b.left, '€')} al giorno</dd>`);
+  const warn = pct != null && pct > 1 ? `<div class="warnbox"><b>Budget superato</b> di ${fmt(b.spent - b.total, '€')}.</div>` : pct != null && pct >= 0.9 ? `<div class="warnbox"><b>Attenzione:</b> hai usato il ${Math.round(pct * 100)}% del budget.</div>` : '';
+  const line = (r, extra) => `<div class="row between small"><span>${esc(r.k)}</span><b>${extra}</b></div>`;
+  const over = b.over.length ? `<div class="warnbox"><b>Voci che hanno sforato</b>${b.over.map(r => line(r, '+' + fmt(r.spent - r.budget, '€') + ' <span class="muted">(' + fmt(r.spent) + ' su ' + fmt(r.budget) + ')</span>')).join('')}</div>` : '';
+  const near = b.near.length ? `<div class="warnbox"><b>Voci oltre il 90%</b>${b.near.map(r => line(r, Math.round(r.pct * 100) + '% <span class="muted">(' + fmt(r.spent) + ' su ' + fmt(r.budget) + ')</span>')).join('')}</div>` : '';
+  const nb = b.rows.length && b.noBudget.length ? `<details class="small"><summary class="muted">Spese in voci senza budget: ≈ ${fmt(b.noBudget.reduce((a, r) => a + r.spent, 0), '€')}</summary>${b.noBudget.map(r => line(r, fmt(r.spent, '€'))).join('')}</details>` : '';
+  const miss = b.miss.length ? `<div class="warnbox">Manca il tasso di ${esc(b.miss.join(', '))}: quelle spese non sono contate.</div>` : '';
+  return `<section class="card"><div class="row between"><h2>Budget del viaggio</h2><button class="btn sm" id="goBudget">Modifica</button></div>${bar}<dl class="kv">${kv.join('')}</dl>${who}${warn}${over}${near}${nb}${miss}</section>`;
+}
+function budgetForm() {
+  const b = T.budget || (T.budget = {total: null, voci: {}}); b.voci = b.voci || {};
+  const keys = T.categories.filter(k => k !== UNJ);
+  if (T.solo && !keys.includes(UNJ)) keys.push(UNJ);
+  const days = T.end && T.end >= T.start ? dayNum(T, T.end) : null;
+  const s = sheet('Budget del viaggio', `<p class="muted small" style="margin:0">Importi in euro${T.solo ? '' : ', per la tua quota'}. Il tetto è il totale che non vuoi superare${days ? ' (' + days + ' giorni)' : ''}; le voci sono facoltative: lascia vuote quelle che non vuoi controllare.</p>
+    <label class="f">Tetto totale del viaggio, €<input class="inp num" id="bTot" inputmode="decimal" placeholder="es. 3950" value="${numIn(b.total)}"></label>
+    <div class="hint" id="bSum"></div>
+    ${keys.map((k, i) => `<label class="f">${esc(k)}<input class="inp" data-bv="${i}" inputmode="decimal" placeholder="—" value="${numIn(b.voci[k])}"></label>`).join('')}`,
+    [{label: 'Salva', cls: 'primary', onClick: async c => {
+      const t = parseNum(s.q('#bTot').value); const voci = {};
+      s.el.querySelectorAll('[data-bv]').forEach(inp => { const v = parseNum(inp.value); if (v > 0) voci[keys[+inp.dataset.bv]] = r2(v); });
+      for (const k in b.voci) if (!keys.includes(k) && b.voci[k] > 0) voci[k] = b.voci[k];   // voci disattivate: il budget resta
+      T.budget = {total: t > 0 ? r2(t) : null, voci};
+      await saveTrip(); c(); render(); toast('Budget salvato');
+    }}]);
+  const sum = () => { let tot = 0; s.el.querySelectorAll('[data-bv]').forEach(inp => { const v = parseNum(inp.value); if (v > 0) tot += v; }); const t = parseNum(s.q('#bTot').value); s.q('#bSum').textContent = tot ? 'Somma delle voci: ' + fmt(tot, '€') + (t > 0 ? (Math.abs(tot - t) < 0.005 ? ', uguale al tetto' : tot > t ? ', supera il tetto di ' + fmt(tot - t, '€') : ', sotto il tetto di ' + fmt(t - tot, '€')) : '') : ''; };
+  s.el.querySelectorAll('input').forEach(i => i.addEventListener('input', sum)); sum();
 }
 
 // ---------- MOVIMENTI ----------
@@ -356,7 +446,7 @@ function expForm(m) {
       if (!(amt > 0)) { toast('Scrivi l\'importo della spesa'); s.q('#fAmt').focus(); return; }
       d.amount = r2(amt); d.cur = s.q('#fCur').value; d.desc = s.q('#fDesc').value.trim(); d.place = s.q('#fPlace').value.trim();
       if (!d.desc) { toast('Scrivi il motivo della spesa'); s.q('#fDesc').focus(); return; }
-      if (!d.cat) d.cat = 'Varie';
+      if (!d.cat) { if (T.voc) { toast('Scegli la voce della spesa'); return; } d.cat = 'Varie'; }
       d.noReceipt = s.q('#fNoRec').value.trim();
       if (pay === 'me' && !myName()) { toast('Scrivi prima il tuo nome in Viaggio › Per il budget'); return; }
       d.method = pay === 'card' || pay === 'me' ? 'card' : ''; d.account = d.method ? s.q('#fAcc').value : '';
@@ -384,10 +474,19 @@ function expForm(m) {
     }}]);
   // categorie
   const drawCats = () => {
-    s.q('#fCats').innerHTML = T.categories.map(c => `<button type="button" class="chip${c === d.cat ? ' on' : ''}" data-c="${esc(c)}">${esc(c)}</button>`).join('') + `<button type="button" class="chip add" id="fCatNew">+ Nuova</button>`;
+    const chip = (c, label) => `<button type="button" class="chip${c === d.cat ? ' on' : ''}" data-c="${esc(c)}">${esc(label)}</button>`;
+    if (T.voc) {
+      const act = T.categories.filter(k => k !== UNJ); if (d.cat && !act.includes(d.cat)) act.push(d.cat);
+      const groups = VOC.map(([cat]) => [cat, act.filter(k => k === cat || k.startsWith(cat + SEP))]).filter(g => g[1].length);
+      const other = act.filter(k => !VOC_KEYS.includes(k));
+      s.q('#fCats').innerHTML = groups.map(([cat, ks]) => ks.length === 1 && ks[0] === cat ? chip(cat, cat) : `<span class="hint" style="flex-basis:100%;margin-top:4px">${esc(cat)}</span>` + ks.map(k => chip(k, catShort(k))).join('')).join('')
+        + (other.length ? `<span class="hint" style="flex-basis:100%;margin-top:4px">Altre voci</span>` + other.map(k => chip(k, k)).join('') : '')
+        + `<button type="button" class="chip add" id="fCatNew">+ Altra voce</button>`;
+    } else
+    s.q('#fCats').innerHTML = T.categories.map(c => chip(c, c)).join('') + `<button type="button" class="chip add" id="fCatNew">+ Nuova</button>`;
     s.q('#fCats').querySelectorAll('[data-c]').forEach(b => b.onclick = () => { d.cat = b.dataset.c; drawCats(); });
     s.q('#fCatNew').onclick = () => {
-      const box = document.createElement('div'); box.className = 'row'; box.innerHTML = `<input class="inp" id="fCatName" placeholder="Nome della categoria"><button class="btn sm primary" type="button">Crea</button>`;
+      const box = document.createElement('div'); box.className = 'row'; box.innerHTML = `<input class="inp" id="fCatName" placeholder="${T.voc ? 'Solo se nessuna voce va bene' : 'Nome della categoria'}"><button class="btn sm primary" type="button">Crea</button>`;
       s.q('#fCats').replaceWith(box); const inp = box.querySelector('input'); inp.focus();
       box.querySelector('button').onclick = () => { const v = inp.value.trim(); if (v) { if (!T.categories.includes(v)) T.categories.push(v); d.cat = v; } const ch = document.createElement('div'); ch.className = 'chips'; ch.id = 'fCats'; box.replaceWith(ch); drawCats(); };
     };
@@ -857,9 +956,16 @@ function exportCSV(from, to) {
 // Una riga per movimento che tocca i soldi di Davide. CSV UTF-8, separatore ";", decimali con la virgola.
 // Quota mia è nella stessa valuta di Importo: nei viaggi da solo è uguale all'importo.
 const BUDGET_HEAD = ['Viaggio', 'Data', 'Tipo', 'Importo', 'Valuta', 'Importo in euro', 'Pagato con', 'Categoria', 'Descrizione', 'Quota mia'];
-const BUDGET_CAT = {Alloggi: 'Alloggio', Pasti: 'Cibo'};
+const BUDGET_CAT = {Alloggi: 'Alloggio', Pasti: 'Cibo'};   // solo per i viaggi creati prima di VIA-VOC
+// Categoria per il budget: "Viaggi › Categoria › Voce" (VIA-VOC); le voci uniche escono "Viaggi › Categoria";
+// una voce personalizzata (eccezione) esce sotto Varie: "Viaggi › Varie › nome".
+function budgetCat(t, cat) {
+  if (VOC_KEYS.includes(cat) || cat === UNJ) return 'Viaggi' + SEP + cat;
+  if (t.voc) return 'Viaggi' + SEP + 'Varie' + (cat ? SEP + cat : '');
+  return 'Viaggi' + SEP + (BUDGET_CAT[cat] || cat || 'Varie');
+}
 function budgetRows(t) {
-  const R = rateInfo(t), me = myName(), same = (a, b) => !!a && !!b && a.trim().toLowerCase() === b.trim().toLowerCase();
+  const R = rateInfo(t), me = myName(), same = sameName;
   const viaggio = t.name + ' (' + t.start + ' – ' + (t.end || '') + ')';
   const eurOf = (v, c) => R[c] != null ? v * R[c] : null;
   const card = a => 'Carta' + (a ? ' ' + a : '');
@@ -868,11 +974,10 @@ function budgetRows(t) {
   const row = (m, tipo, amount, cur, eur, pagato, cat, desc, quota) => out.push({Viaggio: viaggio, Data: m.date, Tipo: tipo, Importo: amount, Valuta: cur, 'Importo in euro': eur, 'Pagato con': pagato, Categoria: cat, Descrizione: desc, 'Quota mia': quota});
   for (const m of [...t.movs].sort(byTime)) {
     if (m.type === 'exp') {
-      const ex = m.excluded || [], part = t.n - ex.length;
-      const quota = t.solo ? m.amount : ex.some(p => same(p, me)) ? 0 : part > 0 ? m.amount / part : 0;
+      const ex = m.excluded || [], quota = myQuota(t, m);
       const pagato = m.method === 'card' ? card(m.account) : m.paidBy ? 'Anticipato da ' + m.paidBy : cashLabel;
       const desc = [m.desc + (m.place ? ' – ' + m.place : ''), !m.photo && 'senza ricevuta' + (m.noReceipt ? ': ' + m.noReceipt : ''), !t.solo && ex.length && 'non hanno partecipato: ' + ex.join(', ')].filter(Boolean).join(' – ');
-      row(m, 'Spesa', m.amount, m.cur, eurOf(m.amount, m.cur), pagato, 'Viaggi › ' + (BUDGET_CAT[m.cat] || m.cat || 'Varie'), desc, quota);
+      row(m, 'Spesa', m.amount, m.cur, eurOf(m.amount, m.cur), pagato, budgetCat(t, m.cat), desc, quota);
     } else if (m.type === 'atm') {
       row(m, 'Prelievo', m.amount, m.cur, m.eurAmt || eurOf(m.amount, m.cur), card(m.account), '', [t.solo ? 'Prelievo bancomat' : 'Prelievo bancomat versato nella cassa comune', m.note].filter(Boolean).join(' – '), m.amount);
     } else if (m.type === 'fx' && t.solo) {
@@ -884,7 +989,7 @@ function budgetRows(t) {
       const e = t.movs.find(x => x.id === m.expId);
       row(m, 'Rimborso ricevuto', m.amount, m.cur, eurOf(m.amount, m.cur), cashLabel, '', (e ? (m.kind === 'adv' ? 'Rimborso del mio anticipo: ' : 'Rimborso della mia quota: ') + e.desc : 'Rimborso dalla cassa') + (m.note ? ' – ' + m.note : ''), m.amount);
     } else if (m.type === 'adj' && t.solo && m.amount < 0) {
-      row(m, 'Spesa', -m.amount, m.cur, eurOf(-m.amount, m.cur), 'Contanti', 'Viaggi › Varie', 'Differenza di contanti dopo il conteggio' + (m.note ? ' – ' + m.note : ''), -m.amount);
+      row(m, 'Spesa', -m.amount, m.cur, eurOf(-m.amount, m.cur), 'Contanti', budgetCat(t, UNJ), 'Differenza di contanti dopo il conteggio' + (m.note ? ' – ' + m.note : ''), -m.amount);
     }
   }
   return out;
@@ -939,7 +1044,9 @@ function renderImpost() {
     ${T.currencies.map(c => `<div class="row between"><b>${esc(c)}</b>${c === 'EUR' ? '<span class="muted small">valuta base</span>' : `<span class="small">${R[c] ? '1 ' + esc(c) + ' = ' + R[c].toFixed(5).replace('.', ',') + ' €' + (T.rates[c] ? ' <span class="pill gold">a mano</span>' : '') : '<span class="pill gold">nessun cambio</span>'} <button class="btn sm ghost" data-rate="${esc(c)}">Tasso</button></span>`}</div>`).join('')}
     <span class="hint">Il cambio medio si calcola dai cambi registrati. Serve per il controvalore in euro.</span>
     <button class="btn sm" id="iCur">+ Aggiungi valuta</button></div>
-  <div class="card"><h2>Categorie</h2><div class="chips">${T.categories.map((c, i) => `<button class="chip" data-cat="${i}">${esc(c)}<span class="x">×</span></button>`).join('')}<button class="chip add" id="iCat">+ Nuova</button></div></div>
+  ${T.voc ? vocCardHTML() : `<div class="card"><h2>Categorie</h2><div class="chips">${T.categories.map((c, i) => `<button class="chip" data-cat="${i}">${esc(c)}<span class="x">×</span></button>`).join('')}<button class="chip add" id="iCat">+ Nuova</button></div>
+    <span class="hint">Questo viaggio usa le vecchie categorie. Puoi passare al vocabolario comune VIA-VOC: le spese già registrate restano come sono.</span><button class="btn sm" id="iToVoc">Usa le voci VIA-VOC</button></div>`}
+  <div class="card"><div class="row between"><h2>Budget del viaggio</h2><button class="btn sm" id="iBudget">${budgetInfo(T) ? 'Modifica' : 'Imposta'}</button></div><span class="muted small">${(() => { const b = budgetInfo(T); return b ? (b.total ? 'Tetto ' + fmt(b.total, '€') : 'Nessun tetto totale') + (b.rows.length ? ' · budget su ' + b.rows.length + ' voc' + (b.rows.length === 1 ? 'e' : 'i') : '') : 'Non impostato.'; })()}</span></div>
   <div class="card"><h2>Backup</h2><p class="muted small" style="margin:0">I dati sono solo su questo telefono. Il backup crea un file con tutto, foto comprese: salvalo su Google Drive o mandalo per email a te stesso.${T.lastBackup ? ' Ultimo: ' + new Date(T.lastBackup).toLocaleString('it-IT') + '.' : ''}</p>
     <div class="grid2"><button class="btn primary" id="iBk">Fai il backup</button><button class="btn" id="iRs">Ripristina</button></div></div>
   <div class="card"><h2>I miei viaggi</h2>${TRIPS.sort((a, b) => b.start.localeCompare(a.start)).map(t => `<div class="row between"><span>${t.id === T.id ? '<b>' + esc(t.name) + '</b>' : esc(t.name)}<span class="muted small"> · ${dmy(t.start)}</span></span>${t.id === T.id ? '<span class="pill">aperto</span>' : `<button class="btn sm" data-open="${t.id}">Apri</button>`}</div>`).join('')}
@@ -948,7 +1055,11 @@ function renderImpost() {
   <p class="muted small" style="text-align:center">Cassa di viaggio · i dati restano sul telefono</p>`;
   $('#iEdit').onclick = () => tripForm(T); $('#iCur').onclick = () => addCurrency(renderImpost);
   document.querySelectorAll('[data-rate]').forEach(b => b.onclick = () => rateForm(b.dataset.rate));
-  document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { const i = +b.dataset.cat, name = T.categories[i]; const used = T.movs.some(m => m.cat === name); if (used) { toast('Categoria usata in alcune spese: non la tolgo'); return; } T.categories.splice(i, 1); saveTrip().then(renderImpost); });
+  document.querySelectorAll('[data-cat]').forEach(b => b.onclick = () => { const i = +b.dataset.cat, name = T.categories[i]; if (name === undefined) return; const used = T.movs.some(m => m.cat === name); if (used) { toast('Categoria usata in alcune spese: non la tolgo'); return; } T.categories.splice(i, 1); saveTrip().then(renderImpost); });
+  $('#iBudget').onclick = () => budgetForm();
+  if ($('#iToVoc')) $('#iToVoc').onclick = () => confirmSheet('Usare le voci VIA-VOC?', 'Le spese già registrate tengono la loro categoria (resta tra le “Altre voci”). Le nuove spese useranno il vocabolario comune.', 'Passa a VIA-VOC', async () => { const used = [...new Set(T.movs.filter(m => m.type === 'exp').map(m => m.cat).filter(Boolean))]; T.voc = 1; T.categories = [...vocDefault(), ...used.filter(k => !VOC_KEYS.includes(k))]; await saveTrip(); renderImpost(); }, false);
+  document.querySelectorAll('[data-voc]').forEach(b => b.onclick = async () => { const k = b.dataset.voc; if (T.categories.includes(k)) { if (T.movs.some(m => m.cat === k)) { toast('Voce usata in alcune spese: resta attiva'); return; } T.categories = T.categories.filter(x => x !== k); } else T.categories = VOC_KEYS.filter(x => x === k || T.categories.includes(x)).concat(T.categories.filter(x => !VOC_KEYS.includes(x))); await saveTrip(); renderImpost(); });
+  if (!$('#iCat')) { /* viaggio VIA-VOC: niente categorie libere da qui */ } else
   $('#iCat').onclick = () => { const s = sheet('Nuova categoria', `<input class="inp" id="nc" placeholder="es. Permessi trekking">`, [{label: 'Crea', cls: 'primary', onClick: async c => { const v = s.q('#nc').value.trim(); if (v && !T.categories.includes(v)) { T.categories.push(v); await saveTrip(); } c(); renderImpost(); }}]); s.q('#nc').focus(); };
   $('#iMe').onchange = async () => { SET.me = $('#iMe').value.trim(); await saveSet(); toast('Nome salvato'); };
   document.querySelectorAll('[data-acc]').forEach(b => b.onclick = async () => { SET.accounts.splice(+b.dataset.acc, 1); await saveSet(); renderImpost(); });
@@ -959,6 +1070,15 @@ function renderImpost() {
   $('#iDel').onclick = () => confirmSheet('Eliminare il viaggio?', `“${esc(T.name)}” e tutte le sue foto verranno cancellati da questo telefono. Fai prima un backup se ti serve.`, 'Elimina', () => deleteTrip(T.id));
   const th = (() => { try { return localStorage.getItem('theme') || ''; } catch (e) { return ''; } })();
   document.querySelectorAll('#iTheme button').forEach(b => { b.classList.toggle('on', b.dataset.t === th); b.onclick = () => { setTheme(b.dataset.t); renderImpost(); }; });
+}
+function vocCardHTML() {
+  const on = k => T.categories.includes(k);
+  const chip = (k, label) => `<button class="chip${on(k) ? ' on' : ''}" data-voc="${esc(k)}" aria-pressed="${on(k)}"${VOC_HINT[k] ? ` title="${esc(VOC_HINT[k])}"` : ''}>${esc(label)}</button>`;
+  const other = T.categories.filter(k => !VOC_KEYS.includes(k) && k !== UNJ);
+  return `<div class="card"><h2>Voci del viaggio</h2><p class="muted small" style="margin:0">Vocabolario comune VIA-VOC: tocca una voce per attivarla o spegnerla. Nella spesa compaiono solo le voci attive.</p>
+    ${VOC.map(([cat, v]) => `<div style="display:flex;flex-direction:column;gap:5px"><span class="hint">${esc(cat)}</span><div class="chips">${v.length ? v.map(x => chip(cat + SEP + x, x)).join('') : chip(cat, cat)}</div></div>`).join('')}
+    ${other.length ? `<div style="display:flex;flex-direction:column;gap:5px"><span class="hint">Altre voci (eccezioni, nel file per il budget escono sotto Varie)</span><div class="chips">${other.map(k => `<button class="chip" data-cat="${T.categories.indexOf(k)}">${esc(k)}<span class="x">×</span></button>`).join('')}</div></div>` : ''}
+    ${T.solo ? `<span class="hint">“${UNJ}” si usa da sola quando, contando i contanti, ne mancano.</span>` : ''}</div>`;
 }
 function setTheme(t) { try { localStorage.setItem('theme', t); } catch (e) {} if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme; }
 function tripForm(t) {
@@ -1005,20 +1125,20 @@ async function deleteTrip(id) {
 // ---------- esempio ----------
 async function loadSample() {
   const start = addDays(todayISO(), -3);
-  const t = newTrip({name: 'Nepal – esempio', code: 'NP-0000', coordinator: '', start, end: addDays(start, 14), n: 12, currencies: ['EUR', 'NPR', 'USD'], sample: true, lastCur: 'NPR'});
+  const t = newTrip({name: 'Nepal – esempio', code: 'NP-0000', coordinator: '', start, end: addDays(start, 14), n: 12, currencies: ['EUR', 'NPR', 'USD'], sample: true, lastCur: 'NPR', budget: {total: 600, voci: {'Pasti › Bar e ristoranti': 60, 'Alloggio › Hotel e B&B': 80, 'Mance': 5}}});
   let seq = 0; const M = o => Object.assign({id: uid(), seq: ++seq}, o);
-  const e1 = M({type: 'exp', date: addDays(start, 1), time: '13:10', amount: 7800, cur: 'NPR', cat: 'Pasti', desc: 'Pranzo di gruppo', place: 'Bhaktapur', excluded: ['Marta', 'Luca'], refundNow: true, noReceipt: ''});
-  const e2 = M({type: 'exp', date: addDays(start, 2), time: '19:30', amount: 240, cur: 'USD', cat: 'Ingressi', desc: 'Permessi ACAP', place: 'Pokhara', paidBy: 'Giorgio', excluded: [], noReceipt: 'Ricevute nominative consegnate ai partecipanti'});
+  const e1 = M({type: 'exp', date: addDays(start, 1), time: '13:10', amount: 7800, cur: 'NPR', cat: 'Pasti › Bar e ristoranti', desc: 'Pranzo di gruppo', place: 'Bhaktapur', excluded: ['Marta', 'Luca'], refundNow: true, noReceipt: ''});
+  const e2 = M({type: 'exp', date: addDays(start, 2), time: '19:30', amount: 240, cur: 'USD', cat: 'Documenti e salute › Visti e permessi', desc: 'Permessi ACAP', place: 'Pokhara', paidBy: 'Giorgio', excluded: [], noReceipt: 'Ricevute nominative consegnate ai partecipanti'});
   t.movs = [
     M({type: 'dep', date: start, time: '09:00', amount: 12 * 350, perHead: 350, cur: 'EUR', note: 'Cassa iniziale'}),
     M({type: 'fx', date: start, time: '11:30', fromAmt: 3000, fromCur: 'EUR', toAmt: 435000, toCur: 'NPR', note: 'Money changer Thamel'}),
-    M({type: 'exp', date: start, time: '16:00', amount: 36000, cur: 'NPR', cat: 'Trasporti', desc: 'Pullmino aeroporto–hotel', place: 'Kathmandu', excluded: [], noReceipt: ''}),
+    M({type: 'exp', date: start, time: '16:00', amount: 36000, cur: 'NPR', cat: 'Trasporti › Taxi e transfer', desc: 'Pullmino aeroporto–hotel', place: 'Kathmandu', excluded: [], noReceipt: ''}),
     M({type: 'exp', date: start, time: '20:00', amount: 6000, cur: 'NPR', cat: 'Mance', desc: 'Mancia autisti', place: 'Kathmandu', excluded: [], noReceipt: 'Tariffa concordata con il referente locale'}),
     e1,
     ...e1.excluded.map(p => M({type: 'ref', kind: 'obl', auto: true, person: p, amount: r2(7800 / 10), cur: 'NPR', expId: e1.id, date: e1.date, time: e1.time})),
-    M({type: 'exp', date: addDays(start, 1), time: '17:00', amount: 18000, cur: 'NPR', cat: 'Guide', desc: 'Guida locale mezza giornata', place: 'Bhaktapur', excluded: [], noReceipt: ''}),
+    M({type: 'exp', date: addDays(start, 1), time: '17:00', amount: 18000, cur: 'NPR', cat: 'Visite ed esperienze › Escursioni e guide', desc: 'Guida locale mezza giornata', place: 'Bhaktapur', excluded: [], noReceipt: ''}),
     e2,
-    M({type: 'exp', date: addDays(start, 3), time: '08:00', amount: 54000, cur: 'NPR', cat: 'Alloggi', desc: 'Guesthouse 2 notti', place: 'Pokhara', excluded: [], noReceipt: ''}),
+    M({type: 'exp', date: addDays(start, 3), time: '08:00', amount: 54000, cur: 'NPR', cat: 'Alloggio › Hotel e B&B', desc: 'Guesthouse 2 notti', place: 'Pokhara', excluded: [], noReceipt: ''}),
   ];
   t.seqCounter = seq; t.people = ['Marta', 'Luca', 'Giorgio'];
   T = t; await saveTrip(); await store.put('meta', T.id, 'current'); go('cassa');
